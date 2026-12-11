@@ -249,3 +249,17 @@ func TestLoginFlowStartIsLimitedAndStoresLittle(t *testing.T) {
 		t.Fatalf("a 3000 byte next was kept (%d bytes)", len(got))
 	}
 }
+
+func TestPagesSendSecurityHeaders(t *testing.T) {
+	e := browserServer(t, "")
+	w := e.request("GET", "/login", nil, false)
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("CSP = %q", csp)
+	}
+	if w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("no nosniff on a page")
+	}
+	if strings.Contains(w.Body.String(), "<script>") {
+		t.Fatal("an inline script would be blocked by the CSP")
+	}
+}

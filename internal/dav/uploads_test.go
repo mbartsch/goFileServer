@@ -155,3 +155,43 @@ func TestUploadLimitsAreConfigurable(t *testing.T) {
 	uploadRequest(t, h, u, "PUT", up+"/2", "123", http.StatusInsufficientStorage) // 4 staged + 3 > 6 staged cap
 	uploadRequest(t, h, u, "PUT", up+"/2", "12", http.StatusCreated)
 }
+
+// afterFirstRead runs fn once, when the body is first read: it stands in for a second chunk PUT landing while this
+// one is still being written.
+type afterFirstRead struct {
+	io.Reader
+	fn   func()
+	done bool
+}
+
+func (a *afterFirstRead) Read(p []byte) (int, error) {
+	if !a.done {
+		a.done = true
+		a.fn()
+	}
+	return a.Reader.Read(p)
+}
+
+func TestParallelChunksCannotOverflowStagingCap(t *testing.T) {
+	h, u := uploadHandler(t)
+	h.MaxChunk, h.MaxStaged = 4, 6
+	const up = "/remote.php/dav/uploads/alice/race"
+	uploadRequest(t, h, u, "MKCOL", up, "", http.StatusCreated)
+	dir := filepath.Join(h.UploadDir, "1", "race")
+	body := &afterFirstRead{Reader: strings.NewReader("1234"), fn: func() {
+		if err := os.WriteFile(filepath.Join(dir, "other"), []byte("12345"), 0o640); err != nil {
+			t.Error(err)
+		}
+	}}
+	r := httptest.NewRequest("PUT", up+"/1", body)
+	r.ContentLength = 4
+	r = r.WithContext(auth.With(r.Context(), &auth.Identity{User: u}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusInsufficientStorage {
+		t.Fatalf("overflowing chunk: %d, want 507", w.Code)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "1")); !os.IsNotExist(err) {
+		t.Fatalf("the overflowing chunk was kept: %v", err)
+	}
+}

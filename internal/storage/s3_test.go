@@ -113,3 +113,11 @@ func TestS3Live(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestListableName(t *testing.T) {
+	for n, want := range map[string]bool{"a.txt": true, "dir": true, "": false, ".": false, "..": false, "../x": false, "a/b": false} {
+		if listableName(n) != want {
+			t.Errorf("listableName(%q) = %v, want %v", n, !want, want)
+		}
+	}
+}

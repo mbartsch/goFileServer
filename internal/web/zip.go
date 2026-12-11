@@ -53,6 +53,12 @@ func (h *Handler) zipPage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// zipSafeName refuses names made outside ncclone (straight on a mount's disk or in its bucket) that an unzip tool
+// could turn into another path: a backslash is a separator on Windows, and . and .. are not names.
+func zipSafeName(n string) bool {
+	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, `\`)
+}
+
 func (h *Handler) zipTree(r *http.Request, zw *zip.Writer, u *users.User, dir, rel string) {
 	n, err := h.FS.Stat(r.Context(), u, path.Join(dir, rel))
 	if err != nil {
@@ -67,6 +73,9 @@ func (h *Handler) zipTree(r *http.Request, zw *zip.Writer, u *users.User, dir, r
 			zw.Create(rel + "/")
 		}
 		for _, k := range kids {
+			if !zipSafeName(path.Base(k.ViewPath)) {
+				continue
+			}
 			h.zipTree(r, zw, u, dir, path.Join(rel, path.Base(k.ViewPath)))
 		}
 		return

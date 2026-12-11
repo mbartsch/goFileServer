@@ -69,10 +69,11 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /index.php/login/v2/poll", h.flowPoll)
 	mux.HandleFunc("GET /index.php/login/v2/flow/{token}", h.flowPage)
 	mux.HandleFunc("POST /index.php/login/v2/grant", h.flowGrant)
-	for _, name := range []string{"files.js", "admin.js", "shares.js", "notify.js"} {
+	for _, name := range []string{"files.js", "admin.js", "shares.js", "notify.js", "confirm.js"} {
 		body, _ := tmplFS.ReadFile("static/" + name)
 		mux.HandleFunc("GET /static/"+name, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Write(body)
 		})
 	}
@@ -81,6 +82,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 func render(w http.ResponseWriter, name string, data any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Frame-Options", "DENY") // the grant page must not be clickjackable
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Pages use only their own scripts and styles (inline style attributes, no inline scripts). Extra protection
+	// on top of template escaping.
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
 	if err := tmpl.ExecuteTemplate(w, name, data); err != nil {
 		slog.Error("template", "name", name, "err", err)
 	}

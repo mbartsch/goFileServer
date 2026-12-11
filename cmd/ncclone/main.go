@@ -194,7 +194,7 @@ func janitorTick(ctx context.Context, store *kv.Store, uploadDir, dataDir string
 	}
 }
 
-// limitBodies caps request bodies of the web UI and OCS at 1 MiB; DAV (uploads) is exempt.
+// limitBodies caps request bodies of the web UI and OCS at 1 MiB and gives them one minute to arrive; DAV (uploads) is exempt.
 func limitBodies(h http.Handler) http.Handler {
 	small := http.MaxBytesHandler(h, 1<<20)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,6 +202,8 @@ func limitBodies(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
+		// A client that trickles a body must not hold the connection forever (not for DAV: uploads can be slow).
+		http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute))
 		small.ServeHTTP(w, r)
 	})
 }

@@ -66,8 +66,8 @@ func (h *Handler) uploads(w http.ResponseWriter, r *http.Request, u *users.User)
 	switch {
 	case r.Method == http.MethodPut && !strings.HasPrefix(chunk, "."):
 		// Caps stop an authenticated user filling the disk with staged chunks (assembly later spools them again).
-		room := h.maxStaged() - dirSize(filepath.Dir(dir))
 		staged := dirSize(filepath.Dir(dir))
+		room := h.maxStaged() - staged
 		if q, err := h.FS.QuotaRoom(r.Context(), u); err != nil {
 			fail(w, r, err)
 			return
@@ -78,6 +78,7 @@ func (h *Handler) uploads(w http.ResponseWriter, r *http.Request, u *users.User)
 			http.Error(w, "upload staging limit reached", http.StatusInsufficientStorage)
 			return
 		}
+		ceiling := staged + room // total staged bytes this user may hold; parallel chunk PUTs recheck it below
 		tmp, err := os.CreateTemp(dir, ".part-*")
 		if err != nil {
 			fail(w, r, err)
@@ -94,7 +95,11 @@ func (h *Handler) uploads(w http.ResponseWriter, r *http.Request, u *users.User)
 			err = cerr
 		}
 		if err == nil {
-			err = os.Rename(tmp.Name(), filepath.Join(dir, chunk))
+			final := filepath.Join(dir, chunk)
+			if err = os.Rename(tmp.Name(), final); err == nil && dirSize(filepath.Dir(dir)) > ceiling {
+				os.Remove(final) // another chunk landed meanwhile and together they overflow: drop this one, the client retries
+				err = errStagingLimit
+			}
 		}
 		if err != nil {
 			os.Remove(tmp.Name())

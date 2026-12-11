@@ -873,3 +873,22 @@ func TestStaticScriptsAreServed(t *testing.T) {
 		}
 	}
 }
+
+func TestZipSafeName(t *testing.T) {
+	for n, want := range map[string]bool{"a.txt": true, "dir": true, "": false, ".": false, "..": false, `..\x`: false, `a\b`: false} {
+		if zipSafeName(n) != want {
+			t.Errorf("zipSafeName(%q) = %v, want %v", n, !want, want)
+		}
+	}
+}
+
+func TestConfirmFormsDoNotUseInlineHandlers(t *testing.T) {
+	// The page CSP blocks inline handlers, so a delete form with onsubmit would lose its confirmation.
+	ents, _ := tmplFS.ReadDir("templates")
+	for _, f := range ents {
+		b, _ := tmplFS.ReadFile("templates/" + f.Name())
+		if regexp.MustCompile(`\son(submit|click|change)=`).Match(b) {
+			t.Errorf("%s has an inline event handler", f.Name())
+		}
+	}
+}

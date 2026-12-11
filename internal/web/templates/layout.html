@@ -22,4 +22,4 @@
     <a class="account-name" href="{{.BasePath}}/account"{{if eq .Active "account"}} aria-current="page"{{end}}>{{.User.DisplayName}}</a>
     <form method="post" action="{{.BasePath}}/logout"><button class="quiet" type="submit">Log out</button></form>
   </div>
-<script src="{{.BasePath}}/static/notify.js" defer></script></header>{{end}}
+<script src="{{.BasePath}}/static/notify.js" defer></script><script src="{{.BasePath}}/static/confirm.js" defer></script></header>{{end}}

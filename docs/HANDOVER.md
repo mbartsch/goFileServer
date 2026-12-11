@@ -249,3 +249,16 @@ Not done from the "1-to-1" list: sessions list is per-browser only (no device na
 - **Risks to design out:** symlinks (refuse, or resolve and stay inside the chosen folder), refusing the data dir, the database and the config file as a source (otherwise an admin could import the secrets into a user's tree), huge trees (run as a background job with progress, not inside one request), and Windows drive paths.
 - **Order of work:** (1) file listing mode in browse with a test that it is admin-only, (2) copy with dry run and conflict choice, (3) job with progress in the admin page, (4) Move with verification, (5) tests: symlink escape, forbidden sources, interrupted run resumes.
 - **Shares ground with R1:** the import loop (walk, skip existing, `vfs.Put`, record status per item) is the same loop R1 needs, so build it once with a "source" interface (local disk now, remote WebDAV later).
+
+## Security review fixes (2026-12-11)
+An opus security review found no critical or high issues. Fixed:
+- **M1** re-shares now stand on the access they came from: `validSharesCTE` (`vfs/shares.go`) is used by `roots()` and `LinkPublic`. A re-share dies when its parent share is gone, expired or its owner disabled, when the re-sharer left the recipient group, and when the file is no longer inside the parent's file. `TestReshareDiesWhenItsSourceAccessIsGone`. Cost: one recursive query per `roots()` call (small share tables only; measure if shares reach the thousands).
+- **M2** PROPFIND: at most 256 distinct property names (`maxPropNames`), duplicates dropped; the chunk-listing body is capped at 1 MiB.
+- **M3** Login Flow start: 20 starts per IP per 15 minutes (`Auth.FlowStartAllowed`), stored User-Agent cut to 200 bytes, `next` over 2 KiB is ignored.
+- **M4** a request with an `Origin` header must be same-origin even with Basic auth (cached browser credentials); desktop clients send none.
+- **L1** chunk PUT rechecks the staged total after writing and drops the chunk if parallel PUTs overflowed the cap (507, the client retries).
+- **L2** web and OCS requests get one minute to send their body (`limitBodies`); DAV is exempt.
+- **L3** HTML pages send a CSP (`default-src 'self'`, inline styles allowed, no inline scripts) and `nosniff`. Inline `onsubmit` handlers are gone: use `data-confirm` on a form (`static/confirm.js`); `TestConfirmFormsDoNotUseInlineHandlers` keeps it that way. Not browser-checked: if a page misbehaves, look at the console for CSP violations first.
+- **L4** zip skips names with a backslash or `.`/`..` (`zipSafeName`). **L5** `S3.List` skips such names (`listableName`).
+- Not fixed (documented): sessions and app passwords survive a password change; klauspost/compress CVE is not reachable (test-only dependency of minio-go).
+- Not reviewed: users/groups admin handlers, group-folder and mount add/update, `web/account.go`, version/trashbin MOVE bodies.

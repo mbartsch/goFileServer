@@ -138,6 +138,12 @@ func (s *S3) Stat(ctx context.Context, p string) (Info, error) {
 	return Info{}, fs.ErrNotExist
 }
 
+// listableName refuses names that keys made outside ncclone (like "pre/../x") would give: they must not become a
+// path that leaves the folder.
+func listableName(n string) bool {
+	return n != "" && n != "." && n != ".." && !strings.Contains(n, "/")
+}
+
 func (s *S3) List(ctx context.Context, dir string) ([]Info, error) {
 	pre, err := s.dirPrefix(dir)
 	if err != nil {
@@ -154,6 +160,9 @@ func (s *S3) List(ctx context.Context, dir string) ([]Info, error) {
 		n := strings.TrimPrefix(o.Key, pre)
 		if dir == "" && strings.TrimSuffix(n, "/") == Internal {
 			continue // hidden like the local backend
+		}
+		if !listableName(strings.TrimSuffix(n, "/")) {
+			continue
 		}
 		if strings.HasSuffix(n, "/") {
 			out = append(out, Info{Name: strings.TrimSuffix(n, "/"), IsDir: true, MTime: o.LastModified})
