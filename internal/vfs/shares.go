@@ -51,19 +51,19 @@ func scanShare(r interface{ Scan(...any) error }) (*Share, error) {
 // CreateShare shares the item at view path p. The actor must hold SharePermission on it and can never grant more than they have.
 // recipient is a username (type user), a group name (group), or ignored (link). Links are read-only.
 func (s *Service) CreateShare(ctx context.Context, actor *users.User, p, kind, recipient string, perms int, expires int64, password string) (*Share, error) {
+	actor, err := s.principal(ctx, actor)
+	if err != nil {
+		return nil, err
+	}
+	n, err := s.stat(ctx, actor, p) // before the lock: it may call a slow backend
+	if err != nil {
+		return nil, err
+	}
 	unlock, lerr := s.lock(ctx, metaLock)
 	if lerr != nil {
 		return nil, lerr
 	}
 	defer unlock()
-	actor, err := s.principal(ctx, actor)
-	if err != nil {
-		return nil, err
-	}
-	n, err := s.stat(ctx, actor, p)
-	if err != nil {
-		return nil, err
-	}
 	if p == "" || hidden(p) || n.MountRoot && n.OwnerID == 0 {
 		return nil, ErrInvalidShare
 	}
@@ -134,11 +134,6 @@ func (s *Service) CreateShare(ctx context.Context, actor *users.User, p, kind, r
 // UpdateSharePermissions changes the permissions of a user or group share the actor owns. Links stay read-only,
 // and the actor can never grant more than they hold on the item. Others get ErrNotExist so ids can't be probed.
 func (s *Service) UpdateSharePermissions(ctx context.Context, actor *users.User, id int64, perms int) error {
-	unlock, lerr := s.lock(ctx, metaLock)
-	if lerr != nil {
-		return lerr
-	}
-	defer unlock()
 	actor, err := s.principal(ctx, actor)
 	if err != nil {
 		return err
@@ -147,10 +142,15 @@ func (s *Service) UpdateSharePermissions(ctx context.Context, actor *users.User,
 	if err != nil {
 		return files.ErrNotExist
 	}
-	n, err := s.statByID(ctx, actor, sh.FileID)
+	n, err := s.statByID(ctx, actor, sh.FileID) // before the lock: it may call a slow backend
 	if err != nil {
 		return err
 	}
+	unlock, lerr := s.lock(ctx, metaLock)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
 	perms &= All
 	if sh.Type == "link" || perms&Read == 0 || perms&^n.Permissions != 0 {
 		return ErrInvalidShare

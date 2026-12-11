@@ -749,3 +749,34 @@ func TestStuckStorageDoesNotBlockOthers(t *testing.T) {
 		t.Fatalf("put on the stuck storage = %v, want deadline exceeded", err)
 	}
 }
+
+// Two moves in opposite directions between the same two storages must both finish (locks are taken in id order).
+func TestOpposingCrossStorageMovesDoNotDeadlock(t *testing.T) {
+	f := newFixture(t)
+	for _, m := range []string{"m1", "m2"} {
+		f.must(f.d.InTx(f.ctx, func(tx *db.Tx) error {
+			sid, err := f.s.Files.CreateLocal(f.ctx, tx, "mounts/"+m)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(f.ctx, `INSERT INTO mounts (storage_id, mount_point) VALUES (?, ?)`, sid, m)
+			return err
+		}))
+	}
+	put := func(p string) {
+		_, _, err := f.s.Put(f.ctx, f.a, p, strings.NewReader("x"), 1, 0, "", Conditions{})
+		f.must(err)
+	}
+	put("m1/a.txt")
+	put("m2/b.txt")
+	ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
+	defer cancel()
+	errs := make(chan error, 2)
+	go func() { _, _, err := f.s.Move(ctx, f.a, "m1/a.txt", "m2/a2.txt", false, Conditions{}); errs <- err }()
+	go func() { _, _, err := f.s.Move(ctx, f.a, "m2/b.txt", "m1/b2.txt", false, Conditions{}); errs <- err }()
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("move: %v", err)
+		}
+	}
+}

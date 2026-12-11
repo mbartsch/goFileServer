@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func form(kv ...string) *strings.Reader {
@@ -769,7 +770,7 @@ func TestThumbnails(t *testing.T) {
 	if err := os.WriteFile(cache, w.Body.Bytes(), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	SweepThumbs(e.web.Files.DataDir, 0)
+	SweepThumbs(e.web.Files.DataDir, -time.Minute)
 	if _, err := os.Stat(cache); !os.IsNotExist(err) {
 		t.Fatal("SweepThumbs kept an old thumbnail")
 	}

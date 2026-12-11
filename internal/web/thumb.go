@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -11,6 +12,7 @@ import (
 	_ "image/gif" // decoders for DecodeConfig/Decode
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -82,6 +84,10 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 	jpg, err := os.ReadFile(cache)
 	if err == nil {
 		os.Chtimes(cache, time.Time{}, time.Now()) // keeps a used thumbnail out of SweepThumbs
+		if len(jpg) == 0 {
+			http.NotFound(w, r)
+			return
+		}
 	} else if jpg, err = h.makeThumb(r, n.Entry.StorageID, n.Entry.Path, cache); err != nil {
 		http.NotFound(w, r)
 		return
@@ -93,12 +99,6 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 
 // makeThumb decodes the image, shrinks it and saves the JPEG at cache (best effort) while returning it.
 func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string) ([]byte, error) {
-	select {
-	case decodeSlots <- struct{}{}:
-		defer func() { <-decodeSlots }()
-	case <-r.Context().Done():
-		return nil, r.Context().Err()
-	}
 	be, err := h.Files.Backend(r.Context(), sid)
 	if err != nil {
 		return nil, err
@@ -107,32 +107,51 @@ func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	cfg, _, err := image.DecodeConfig(f)
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > thumbMaxPixels {
-		return nil, fmt.Errorf("image missing or too large")
-	}
-	if _, err := f.Seek(0, 0); err != nil {
-		return nil, err
-	}
-	src, _, err := image.Decode(f)
+	// Read the file before taking a decode slot: a hung backend must not hold the slots.
+	raw, err := io.ReadAll(io.LimitReader(f, thumbMaxBytes+1))
+	f.Close()
 	if err != nil {
 		return nil, err
+	}
+	select {
+	case decodeSlots <- struct{}{}:
+		defer func() { <-decodeSlots }()
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > thumbMaxPixels || len(raw) > thumbMaxBytes {
+		saveThumb(cache, nil) // remember that this file has no thumbnail
+		return nil, errNoThumb
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		saveThumb(cache, nil)
+		return nil, errNoThumb
 	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, shrink(src, thumbSize), &jpeg.Options{Quality: 80}); err != nil {
 		return nil, err
 	}
-	if os.MkdirAll(filepath.Dir(cache), 0o750) == nil {
-		if tmp, err := os.CreateTemp(filepath.Dir(cache), "tmp-*"); err == nil {
-			_, werr := tmp.Write(buf.Bytes())
-			if tmp.Close(); werr == nil && os.Rename(tmp.Name(), cache) == nil {
-				return buf.Bytes(), nil
-			}
-			os.Remove(tmp.Name())
-		}
-	}
+	saveThumb(cache, buf.Bytes())
 	return buf.Bytes(), nil
+}
+
+var errNoThumb = errors.New("no thumbnail for this file")
+
+// saveThumb writes the cache file atomically, best effort. An empty file means "no thumbnail".
+func saveThumb(cache string, b []byte) {
+	if os.MkdirAll(filepath.Dir(cache), 0o750) != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(cache), "tmp-*")
+	if err != nil {
+		return
+	}
+	_, werr := tmp.Write(b)
+	if tmp.Close(); werr != nil || os.Rename(tmp.Name(), cache) != nil {
+		os.Remove(tmp.Name())
+	}
 }
 
 // shrink scales src so its longer side is at most max, averaging the source pixels under each target pixel,

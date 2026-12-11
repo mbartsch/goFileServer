@@ -160,12 +160,14 @@ func bootstrapAdmin(ctx context.Context, us *users.Service) error {
 func janitor(ctx context.Context, store *kv.Store, uploadDir, dataDir string) {
 	t := time.NewTicker(15 * time.Minute)
 	defer t.Stop()
-	for {
+	for i := 0; ; i++ {
 		if err := store.Sweep(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("kv sweep", "err", err)
 		}
 		dav.SweepUploads(uploadDir, 24*time.Hour)
-		web.SweepThumbs(dataDir, 30*24*time.Hour)
+		if i%4 == 0 { // hourly: the sweep stats every cached file
+			web.SweepThumbs(dataDir, 30*24*time.Hour)
+		}
 		select {
 		case <-ctx.Done():
 			return

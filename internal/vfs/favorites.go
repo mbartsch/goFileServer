@@ -9,19 +9,19 @@ import (
 
 // ToggleFavorite stars or unstars the item at view path p for u (needs Read) and reports the new state.
 func (s *Service) ToggleFavorite(ctx context.Context, u *users.User, p string) (bool, error) {
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return false, err
+	}
+	n, err := s.stat(ctx, u, p) // before the lock: it may call a slow backend
+	if err != nil {
+		return false, err
+	}
 	unlock, lerr := s.lock(ctx, metaLock)
 	if lerr != nil {
 		return false, lerr
 	}
 	defer unlock()
-	u, err := s.principal(ctx, u)
-	if err != nil {
-		return false, err
-	}
-	n, err := s.stat(ctx, u, p)
-	if err != nil {
-		return false, err
-	}
 	res, err := s.Files.DB.Exec(ctx, `DELETE FROM favorites WHERE user_id = ? AND file_id = ?`, u.ID, n.Entry.ID)
 	if err != nil {
 		return false, err
@@ -57,11 +57,6 @@ func (s *Service) Favorites(ctx context.Context, u *users.User) ([]*Node, error)
 	if err != nil {
 		return nil, err
 	}
-	unlock, lerr := s.lock(ctx, metaLock)
-	if lerr != nil {
-		return nil, lerr
-	}
-	defer unlock()
 	u, err = s.principal(ctx, u)
 	if err != nil {
 		return nil, err
