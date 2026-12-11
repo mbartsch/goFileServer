@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -787,6 +788,42 @@ func TestThumbnails(t *testing.T) {
 	}
 	if w := e.request("GET", "/thumb?path=pic.png", nil, false); w.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous thumb: %d", w.Code)
+	}
+
+	// A file that can't be thumbnailed leaves a marker: not retried for 4 hours, retried after, bad after 24 hours.
+	fn, err := e.web.FS.Stat(ctx, e.user, "fake.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := e.web.thumbFile(fn.Entry.StorageID, fn.Entry.ID, fn.Entry.ETag)
+	marker := func() string { b, _ := os.ReadFile(slot); return string(b) }
+	setMarker := func(first, last time.Duration) {
+		now := time.Now()
+		m := fmt.Sprintf("F%d,%d", now.Add(-first).Unix(), now.Add(-last).Unix())
+		if err := os.WriteFile(slot, []byte(m), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func() int { return e.request("GET", "/thumb?path=fake.png", nil, true).Code }
+	if !strings.HasPrefix(marker(), "F") {
+		t.Fatalf("no failure marker after the first failed attempt: %q", marker())
+	}
+	setMarker(time.Hour, time.Hour)
+	before := marker()
+	if get() != http.StatusNotFound || marker() != before {
+		t.Fatal("retried before 4 hours")
+	}
+	setMarker(5*time.Hour, 5*time.Hour)
+	before = marker()
+	if get() != http.StatusNotFound || marker() == before || !strings.HasPrefix(marker(), "F") {
+		t.Fatalf("no retry after 4 hours: %q", marker())
+	}
+	setMarker(25*time.Hour, 5*time.Hour)
+	if get() != http.StatusNotFound || marker() != "B" {
+		t.Fatalf("not marked bad after 24 hours: %q", marker())
+	}
+	if get() != http.StatusNotFound || marker() != "B" {
+		t.Fatal("a bad file was retried")
 	}
 }
 

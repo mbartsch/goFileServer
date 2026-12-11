@@ -81,14 +81,22 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cache := h.thumbFile(n.Entry.StorageID, n.Entry.ID, n.Entry.ETag)
+	var prior *thumbFail
 	jpg, err := os.ReadFile(cache)
 	if err == nil {
 		os.Chtimes(cache, time.Time{}, time.Now()) // keeps a used thumbnail out of SweepThumbs
-		if len(jpg) == 0 {
-			http.NotFound(w, r)
-			return
+		if f, ok := parseFail(jpg); ok {
+			if f.bad || time.Since(f.last) < thumbRetryAfter {
+				http.NotFound(w, r)
+				return
+			}
+			prior, err = &f, os.ErrNotExist // time to try again
 		}
-	} else if jpg, err = h.makeThumb(r, n.Entry.StorageID, n.Entry.Path, cache); err != nil {
+	}
+	if err != nil {
+		jpg, err = h.makeThumb(r, n.Entry.StorageID, n.Entry.Path, cache, prior)
+	}
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -98,7 +106,7 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 }
 
 // makeThumb decodes the image, shrinks it and saves the JPEG at cache (best effort) while returning it.
-func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string) ([]byte, error) {
+func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string, prior *thumbFail) ([]byte, error) {
 	be, err := h.Files.Backend(r.Context(), sid)
 	if err != nil {
 		return nil, err
@@ -121,13 +129,11 @@ func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string) ([]byte
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > thumbMaxPixels || len(raw) > thumbMaxBytes {
-		saveThumb(cache, nil) // remember that this file has no thumbnail
-		return nil, errNoThumb
+		return nil, recordFail(cache, prior)
 	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		saveThumb(cache, nil)
-		return nil, errNoThumb
+		return nil, recordFail(cache, prior)
 	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, shrink(src, thumbSize), &jpeg.Options{Quality: 80}); err != nil {
@@ -139,7 +145,47 @@ func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string) ([]byte
 
 var errNoThumb = errors.New("no thumbnail for this file")
 
-// saveThumb writes the cache file atomically, best effort. An empty file means "no thumbnail".
+// A file that can't be thumbnailed leaves a marker in its cache slot instead of a JPEG: "F<first>,<last>" (unix seconds
+// of the first and the latest failed attempt) or "B". It is retried once the last attempt is thumbRetryAfter old.
+// An attempt that fails thumbGiveUpAfter after the first one makes it "B": bad for good (until the file changes, which
+// changes the cache key).
+const (
+	thumbRetryAfter  = 4 * time.Hour
+	thumbGiveUpAfter = 24 * time.Hour
+)
+
+type thumbFail struct {
+	first, last time.Time
+	bad         bool
+}
+
+func parseFail(b []byte) (f thumbFail, ok bool) {
+	if string(b) == "B" {
+		return thumbFail{bad: true}, true
+	}
+	var first, last int64
+	if n, _ := fmt.Sscanf(string(b), "F%d,%d", &first, &last); n != 2 {
+		return f, false
+	}
+	return thumbFail{first: time.Unix(first, 0), last: time.Unix(last, 0)}, true
+}
+
+// recordFail notes a failed attempt in the cache slot and returns errNoThumb.
+func recordFail(cache string, prior *thumbFail) error {
+	now := time.Now()
+	first := now
+	if prior != nil {
+		first = prior.first
+	}
+	if now.Sub(first) >= thumbGiveUpAfter {
+		saveThumb(cache, []byte("B"))
+	} else {
+		saveThumb(cache, []byte(fmt.Sprintf("F%d,%d", first.Unix(), now.Unix())))
+	}
+	return errNoThumb
+}
+
+// saveThumb writes the cache file atomically, best effort.
 func saveThumb(cache string, b []byte) {
 	if os.MkdirAll(filepath.Dir(cache), 0o750) != nil {
 		return
