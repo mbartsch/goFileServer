@@ -211,3 +211,27 @@ Done and tested (87 tests):
 - Browser-verified against the real binary (migrations 005-008 applied to an existing DB): thumbnails, PDF preview, star persisted, share to another user, that user's badge/notification/incoming table, recipient search, account page.
 Not done from the "1-to-1" list: sessions list is per-browser only (no device names), no WebP thumbnails, no favorites/locks on shared files across users, chunked-upload single spool (see above), notifications only for shares (no email/push), and everything on the first list that is out of scope (federation, encryption, office editing, multi-node).
 
+
+## Roadmap (not started; design notes only, 2026-12-11)
+
+### R1. Migrate from a remote ownCloud/Nextcloud server
+- **What:** an admin (or a user, for their own account) enters the remote URL, username and an app password. ncclone copies that account's files into a local folder through the remote's WebDAV (`/remote.php/dav/files/{user}`): PROPFIND depth 1 walk, GET each file, write through `vfs.Put` with the remote mtime. No new dependency: `net/http` plus the XML types the `dav` package already has.
+- **Resumable and idempotent:** a `migrations` table (id, owner, remote URL, remote user, state) and a `migration_items` table (remote path, remote etag, size, status). A re-run skips items whose etag and size are unchanged and retries failed ones. Progress and errors are visible in the admin UI and per item. A dry run only counts files and bytes.
+- **Rules:** one-way and read-only on the remote side. Credentials are used for the run and not stored after it (or stored encrypted, if scheduled re-syncs are wanted). Respect quota (stop with a clear error), bandwidth limit option, and per-file size limit. Files go through `vfs`, so activity, versions and checksums work as for any upload. Verify with `OC-Checksum` when the remote sends one.
+- **Not in v1:** shares, comments, tags, favorites, calendars, contacts, trash and versions of the remote. Versions could come later through `/remote.php/dav/versions`. Users must exist locally first (no automatic account creation).
+- **Tests:** an e2e test that points the migrator at this server's own DAV (a second ncclone instance in the test), including an interrupted run that resumes.
+
+### R2. Tiered storage (cold files move to a second storage, the reference stays)
+- **What:** a rule says "files matching X not accessed for N days move to storage S". Example: `*.jpg`, 2 years, to the S3 mount. The `filecache` row keeps its id, path, size, ETag and share/favorite/version links, so clients, shares and file ids don't change. Only the bytes move.
+- **Data model:** add nullable `filecache.tier_storage_id` and `tier_path`. Null means the bytes are at (`storage_id`, `path`) as today. Add `filecache.accessed_at`, updated on download in batches (an in-memory map flushed every minute, so reads don't write to the DB each time). A `tier_rules` table: owner scope (all, user, or one storage), glob or MIME match, min age, target storage, enabled.
+- **The seam:** reads must not call `Files.Backend(StorageID).Open(Path)` directly any more. Today that pattern is in DAV GET, zip, thumbnails, previews, version restore and the chunked-upload assembly. Add one `files.Open(entry)` that picks the tier location, and move every reader onto it first. This refactor is the real cost of R2.
+- **Mover (janitor job):** for each rule, select candidates by age and pattern, copy to the target, verify size (and checksum when known), set `tier_*` in one transaction, then delete the local bytes. Crash safety: the copy happens before the row changes, and an orphan blob in the target is harmless and removable. Take the storage lock (`vfs/locks.go`) only around the row update and the local delete, not around the copy.
+- **Interactions to design before building:**
+  - `reconcile` must not treat a tiered file as "missing on disk" and drop its row.
+  - Overwrite or delete of a tiered file removes the remote blob. Move and rename only touch the row.
+  - Versions and trash: decide whether old versions tier too (simplest: they follow the file's rule by their own age).
+  - Reads of a tiered file stream from the target (no recall in v1). Optional later: recall on the second access within N days.
+  - Quota counts tiered bytes as before. A per-storage "bytes saved locally" figure belongs in the admin page.
+  - Permissions are unchanged, because the row and `vfs` stay the authority.
+- **Cost and risk:** S3 egress and request cost on reads of cold files, and the target storage becoming a single point of failure for those files. Show both in the rule editor.
+- **Order of work:** (1) `files.Open` seam with no behavior change, (2) `accessed_at` tracking, (3) migration and the mover with one hard-coded rule under test, (4) rules table and admin UI, (5) dry-run report ("this rule would move 12,000 files, 41 GB").
