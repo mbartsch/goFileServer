@@ -24,10 +24,17 @@ const (
 
 var prefixes = map[string]string{nsDAV: "d", nsOC: "oc", nsNC: "nc"}
 
-// parsePropfind returns the requested property names; nil means allprop.
+// maxPropNames bounds the distinct property names one PROPFIND may ask for: each unknown name costs a 404 entry per
+// listed item, so an unbounded list multiplies into a huge response.
+const maxPropNames = 256
+
+var errTooManyProps = errors.New("too many properties requested")
+
+// parsePropfind returns the requested property names (without duplicates); nil means allprop.
 func parsePropfind(body io.Reader) ([]xml.Name, error) {
 	dec := xml.NewDecoder(body)
 	var names []xml.Name
+	seen := map[xml.Name]bool{}
 	depth, propDepth := 0, -1
 	for {
 		tok, err := dec.Token()
@@ -42,7 +49,13 @@ func parsePropfind(body io.Reader) ([]xml.Name, error) {
 			depth++
 			switch {
 			case propDepth >= 0 && depth == propDepth+1:
-				names = append(names, t.Name)
+				if !seen[t.Name] {
+					if len(names) >= maxPropNames {
+						return nil, errTooManyProps
+					}
+					seen[t.Name] = true
+					names = append(names, t.Name)
+				}
 			case t.Name.Space == nsDAV && t.Name.Local == "prop" && propDepth < 0:
 				propDepth = depth
 			case t.Name.Space == nsDAV && (t.Name.Local == "allprop" || t.Name.Local == "propname"):

@@ -119,7 +119,7 @@ type root struct {
 // roots lists the mounts and incoming user/group shares grafted into u's tree, deepest first
 // so the most specific root wins in statWithRoots. Duplicate mount points keep the first row.
 func (s *Service) roots(ctx context.Context, u *users.User) ([]root, error) {
-	rows, err := s.Files.DB.Query(ctx, `
+	rows, err := s.Files.DB.Query(ctx, validSharesCTE+`
 		SELECT 'm' || MIN(m.id), m.mount_point, m.storage_id, '', 0, MAX(CASE WHEN m.read_only THEN 1 ELSE 15 END), 0
 		  FROM mounts m
 		 WHERE (m.user_id IS NULL AND m.group_id IS NULL) OR m.user_id = ?
@@ -130,9 +130,10 @@ func (s *Service) roots(ctx context.Context, u *users.User) ([]root, error) {
 		  FROM shares sh JOIN filecache f ON f.id = sh.file_id
 		 WHERE sh.owner_id <> ? AND (sh.expires_at = 0 OR sh.expires_at > ?)
 		   AND EXISTS (SELECT 1 FROM users o WHERE o.id = sh.owner_id AND NOT o.disabled)
+		   AND (sh.parent_share_id IS NULL OR sh.id IN (SELECT id FROM valid))
 		   AND (sh.recipient_user_id = ?
 		    OR sh.recipient_group_id IN (SELECT group_id FROM group_members WHERE user_id = ?))
-		 ORDER BY 1`, u.ID, u.ID, u.ID, time.Now().Unix(), u.ID, u.ID)
+		 ORDER BY 1`, time.Now().Unix(), u.ID, u.ID, u.ID, time.Now().Unix(), u.ID, u.ID)
 	if err != nil {
 		return nil, err
 	}

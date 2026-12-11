@@ -780,3 +780,51 @@ func TestOpposingCrossStorageMovesDoNotDeadlock(t *testing.T) {
 		}
 	}
 }
+
+// A re-share stands only on the access it came from: it dies when the re-sharer leaves the group, and when the
+// file is moved out of the shared folder.
+func TestReshareDiesWhenItsSourceAccessIsGone(t *testing.T) {
+	f := newFixture(t)
+	f.setup()
+	var gid int64
+	f.must(f.d.QueryRow(f.ctx, `INSERT INTO groups (name) VALUES ('team') RETURNING id`).Scan(&gid))
+	_, err := f.d.Exec(f.ctx, `INSERT INTO group_members (group_id, user_id, source) VALUES (?, ?, 'local')`, gid, f.b.ID)
+	f.must(err)
+	_, err = f.s.CreateShare(f.ctx, f.a, "X", "group", "team", All, 0, "")
+	f.must(err)
+	link, err := f.s.CreateShare(f.ctx, f.b, "X", "link", "", Read, 0, "")
+	f.must(err)
+	_, err = f.s.CreateShare(f.ctx, f.b, "X", "user", "carol", Read, 0, "")
+	f.must(err)
+	if _, err := f.s.LinkPublic(f.ctx, link.Token); err != nil || !f.visible(f.c, "X/in.txt") {
+		t.Fatalf("re-share should work while bob is in the group: %v", err)
+	}
+
+	// Trigger 1: bob leaves the group.
+	_, err = f.d.Exec(f.ctx, `DELETE FROM group_members WHERE group_id = ? AND user_id = ?`, gid, f.b.ID)
+	f.must(err)
+	if _, err := f.s.LinkPublic(f.ctx, link.Token); !errors.Is(err, files.ErrNotExist) {
+		t.Fatalf("link survived the re-sharer leaving the group: %v", err)
+	}
+	if f.visible(f.c, "X/in.txt") {
+		t.Fatal("share to carol survived the re-sharer leaving the group")
+	}
+	_, err = f.d.Exec(f.ctx, `INSERT INTO group_members (group_id, user_id, source) VALUES (?, ?, 'local')`, gid, f.b.ID)
+	f.must(err)
+	if _, err := f.s.LinkPublic(f.ctx, link.Token); err != nil {
+		t.Fatalf("link did not come back with the membership: %v", err)
+	}
+
+	// Trigger 2: the shared file is moved out of the folder the re-share came from.
+	f.must(func() error { _, err := f.s.Mkdir(f.ctx, f.a, "X/sub"); return err }())
+	sub, err := f.s.CreateShare(f.ctx, f.b, "X/sub", "link", "", Read, 0, "")
+	f.must(err)
+	if _, err := f.s.LinkPublic(f.ctx, sub.Token); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = f.s.Move(f.ctx, f.a, "X/sub", "private", false, Conditions{})
+	f.must(err)
+	if _, err := f.s.LinkPublic(f.ctx, sub.Token); !errors.Is(err, files.ErrNotExist) {
+		t.Fatalf("link exposes a folder moved out of the share: %v", err)
+	}
+}

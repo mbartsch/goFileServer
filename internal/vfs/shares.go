@@ -166,6 +166,33 @@ func (s *Service) UpdateSharePermissions(ctx context.Context, actor *users.User,
 	return nil
 }
 
+// validSharesCTE (one ? = now) lists the ids of shares that still stand on the access they were made from: a share
+// with no parent always does; a re-share does while its parent share is itself valid, not expired, its owner is
+// not disabled, it still reaches the re-sharer (they may have left the group), and the re-shared file is still
+// inside the parent's file (it may have been moved out). Without this, a re-share keeps working after the access
+// it came from is gone.
+const validSharesCTE = `WITH RECURSIVE valid(id) AS (
+	SELECT sh.id FROM shares sh WHERE sh.parent_share_id IS NULL
+	UNION ALL
+	SELECT c.id FROM shares c
+	  JOIN valid v ON c.parent_share_id = v.id
+	  JOIN shares p ON p.id = v.id
+	  JOIN filecache pf ON pf.id = p.file_id
+	  JOIN filecache cf ON cf.id = c.file_id
+	 WHERE (p.expires_at = 0 OR p.expires_at > ?)
+	   AND EXISTS (SELECT 1 FROM users o WHERE o.id = p.owner_id AND NOT o.disabled)
+	   AND (p.recipient_user_id = c.owner_id
+	    OR p.recipient_group_id IN (SELECT group_id FROM group_members WHERE user_id = c.owner_id))
+	   AND pf.storage_id = cf.storage_id
+	   AND (cf.path = pf.path OR substr(cf.path, 1, length(pf.path) + 1) = pf.path || '/')
+)`
+
+// shareStands reports whether the share still stands on the access it was made from (see validSharesCTE).
+func (s *Service) shareStands(ctx context.Context, id int64) bool {
+	var one int
+	return s.Files.DB.QueryRow(ctx, validSharesCTE+` SELECT 1 FROM valid WHERE id = ?`, time.Now().Unix(), id).Scan(&one) == nil
+}
+
 func (s *Service) share(ctx context.Context, where string, args ...any) (*Share, error) {
 	return scanShare(s.Files.DB.QueryRow(ctx, `SELECT `+shareCols+shareFrom+` WHERE `+where, args...))
 }
@@ -300,7 +327,7 @@ func (s *Service) LinkPublic(ctx context.Context, token string) (*Share, error) 
 	if err != nil {
 		return nil, err
 	}
-	if sh.ExpiresAt != 0 && sh.ExpiresAt <= time.Now().Unix() {
+	if sh.ExpiresAt != 0 && sh.ExpiresAt <= time.Now().Unix() || !s.shareStands(ctx, sh.ID) {
 		return nil, files.ErrNotExist
 	}
 	return sh, nil

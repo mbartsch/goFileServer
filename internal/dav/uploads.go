@@ -248,7 +248,7 @@ func (h *Handler) listChunks(w http.ResponseWriter, r *http.Request, dir, prefix
 	if !ok {
 		return
 	}
-	want, err := parsePropfind(r.Body)
+	want, err := parsePropfind(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		http.Error(w, "bad PROPFIND body", http.StatusBadRequest)
 		return

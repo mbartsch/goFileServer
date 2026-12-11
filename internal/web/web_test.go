@@ -218,3 +218,34 @@ func TestBrowserPrefixLoginFormsAndFlow(t *testing.T) {
 		t.Fatalf("static script: %d %q", w.Code, w.Header().Get("Content-Type"))
 	}
 }
+
+func TestLoginFlowStartIsLimitedAndStoresLittle(t *testing.T) {
+	e := browserServer(t, "")
+	start := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "http://example.test/index.php/login/v2", nil)
+		r.Header.Set("User-Agent", strings.Repeat("a", 5000))
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w
+	}
+	var out struct{ Login string }
+	w := start()
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		t.Fatalf("flow start: %d %s", w.Code, w.Body)
+	}
+	token := out.Login[strings.LastIndex(out.Login, "/")+1:]
+	raw, err := e.web.KV.Get(context.Background(), "lf:"+token)
+	if err != nil || len(raw) > 400 {
+		t.Fatalf("stored flow is %d bytes (err %v): the User-Agent was not cut", len(raw), err)
+	}
+	var last int
+	for i := 0; i < 30; i++ {
+		last = start().Code
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("30 more starts from one address: last status %d, want 429", last)
+	}
+	if got := e.web.localNext("/" + strings.Repeat("a", 3000)); got != "/" {
+		t.Fatalf("a 3000 byte next was kept (%d bytes)", len(got))
+	}
+}

@@ -100,7 +100,7 @@ func (h *Handler) render(w http.ResponseWriter, name string, data map[string]any
 func (h *Handler) localNext(s string) string {
 	u, err := url.Parse(s)
 	base := h.basePath()
-	if err == nil && !u.IsAbs() && u.Host == "" && strings.HasPrefix(u.Path, "/") &&
+	if err == nil && len(s) <= 2048 && // it is stored in the kv for unauthenticated requests !u.IsAbs() && u.Host == "" && strings.HasPrefix(u.Path, "/") &&
 		!strings.HasPrefix(u.Path, "//") && !strings.ContainsAny(u.Path, "\\\r\n") &&
 		(base == "" || path.Clean(u.Path) == base || strings.HasPrefix(path.Clean(u.Path), base+"/")) {
 		return s
@@ -267,8 +267,16 @@ type flow struct {
 }
 
 func (h *Handler) flowStart(w http.ResponseWriter, r *http.Request) {
+	if !h.Auth.FlowStartAllowed(r) {
+		http.Error(w, "too many login flows, try again later", http.StatusTooManyRequests)
+		return
+	}
 	login, poll := auth.RandomToken(), auth.RandomToken()
-	f, _ := json.Marshal(flow{Poll: poll, Client: r.UserAgent()})
+	client := r.UserAgent()
+	if len(client) > 200 { // the header can be 1 MiB and nobody is logged in yet
+		client = client[:200]
+	}
+	f, _ := json.Marshal(flow{Poll: poll, Client: client})
 	if h.KV.Set(r.Context(), "lf:"+login, string(f), flowTTL) != nil || h.KV.Set(r.Context(), "lfp:"+poll, "", flowTTL) != nil {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return

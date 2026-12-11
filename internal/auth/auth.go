@@ -88,6 +88,16 @@ func (a *Auth) LinkThrottled(r *http.Request) bool {
 	return err == nil && n >= maxFailures
 }
 
+// maxFlowStarts is how many Login Flow v2 flows one IP may start per failWindow. Each flow stores a few hundred
+// bytes for 20 minutes, and starting one needs no login.
+const maxFlowStarts = 20
+
+// FlowStartAllowed counts a Login Flow start from the client IP and reports whether it is within the limit.
+func (a *Auth) FlowStartAllowed(r *http.Request) bool {
+	n, err := a.KV.Incr(r.Context(), "lfs:"+a.ClientIP(r), failWindow)
+	return err != nil || n <= maxFlowStarts
+}
+
 // Failures are counted per (IP, username) so users behind one NAT or proxy do not lock each other out,
 // plus a much higher per-IP ceiling against one address guessing many usernames.
 // shortcut: no account-wide counter (it would let anyone lock a victim out); add 2FA/captcha for distributed guessing.
@@ -177,7 +187,9 @@ func (a *Auth) Require(h http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if id.Cookie && !a.SameOrigin(r) {
+		// A request that carries an Origin header comes from a browser page. Browsers also send cached Basic
+		// credentials, so the same-origin rule must cover Basic auth too. Desktop clients send no Origin.
+		if (id.Cookie || r.Header.Get("Origin") != "") && !a.SameOrigin(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}

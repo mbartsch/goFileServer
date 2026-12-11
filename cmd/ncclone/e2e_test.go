@@ -281,6 +281,14 @@ func clientFlow(t *testing.T, driver, dsn string) {
 		t.Fatal("Depth-0 root poll missed an on-disk change")
 	}
 
+	// Basic credentials cached by a browser must not make cross-site requests work: a foreign Origin is refused,
+	// the same Origin and no Origin (desktop clients) are fine.
+	e.expect(e.do("PROPFIND", davRoot+"/", nil, "Depth", "0", "Origin", "https://evil.example"), 207)
+	e.expect(e.do("MKCOL", davRoot+"/csrf", nil, "Origin", "https://evil.example"), 403)
+	e.expect(e.do("GET", davRoot+"/csrf", nil), 404)
+	e.expect(e.do("MKCOL", davRoot+"/csrf", nil, "Origin", srv.URL), 201)
+	e.expect(e.do("DELETE", davRoot+"/csrf", nil), 204)
+
 	// --- Security ------------------------------------------------------------
 	e.expect(e.do("PUT", davRoot+"/.ncc/x", strings.NewReader("x")), 403)                    // reserved folder
 	e.expect(e.do("PROPFIND", "/remote.php/dav/files/someoneelse/", nil, "Depth", "0"), 404) // other user's tree
