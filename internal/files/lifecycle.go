@@ -728,84 +728,107 @@ func (s *Service) Recover(ctx context.Context) error {
 var pruneBatch, pruneRounds = 500, 20
 
 // Prune permanently removes expired history. Nonpositive ages disable that class of retention. One failing item does
-// not stop the others; the errors are returned together.
+// not stop the others; the errors are returned together (see pruneEach).
 func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration) error {
 	var errs []error
 	if versionAge > 0 {
-		errs = append(errs, s.pruneVersions(ctx, time.Now().Add(-versionAge).Unix()))
+		errs = append(errs, s.pruneEach(ctx, s.expiredVersions(time.Now().Add(-versionAge).Unix())))
 	}
 	if trashAge > 0 {
-		errs = append(errs, s.pruneTrash(ctx, time.Now().Add(-trashAge).Unix()))
+		errs = append(errs, s.pruneEach(ctx, s.expiredTrash(time.Now().Add(-trashAge).Unix())))
 	}
 	return errors.Join(errs...)
 }
 
-func (s *Service) pruneVersions(ctx context.Context, before int64) error {
+// pruneItem is one expired thing and how to remove it.
+type pruneItem struct {
+	id     int64
+	remove func() error
+}
+
+// pruneEach removes batches of items: load(after) returns up to pruneBatch items with id > after, in id order.
+// A failing item does not stop the walk, so newer items are still reached. A round in which every item failed means
+// the backend is down: stop there instead of waiting on a timeout per item. The error names the first 3 failures and
+// counts the rest, so one bad hour is one short log line.
+func (s *Service) pruneEach(ctx context.Context, load func(ctx context.Context, after int64) ([]pruneItem, error)) error {
 	var errs []error
-	for round, last := 0, int64(0); round < pruneRounds; round++ {
-		rows, err := s.DB.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at FROM versions WHERE created_at < ? AND id > ? ORDER BY id LIMIT ?`, before, last, pruneBatch)
-		if err != nil {
-			return errors.Join(append(errs, err)...)
+	failed := 0
+	fail := func(err error) {
+		if failed++; failed <= 3 {
+			errs = append(errs, err)
 		}
-		var batch []Version
+	}
+	for round, last := 0, int64(0); round < pruneRounds && ctx.Err() == nil; round++ {
+		batch, err := load(ctx, last)
+		if err != nil {
+			fail(err)
+			break
+		}
+		roundFailed := 0
+		for _, it := range batch {
+			last = it.id
+			if err := it.remove(); err != nil {
+				roundFailed++
+				fail(err)
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		if len(batch) < pruneBatch || roundFailed == len(batch) {
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		fail(err)
+	}
+	if failed > 3 {
+		errs = append(errs, fmt.Errorf("... and %d more failures", failed-3))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) expiredVersions(before int64) func(context.Context, int64) ([]pruneItem, error) {
+	return func(ctx context.Context, after int64) ([]pruneItem, error) {
+		rows, err := s.DB.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at FROM versions WHERE created_at < ? AND id > ? ORDER BY id LIMIT ?`, before, after, pruneBatch)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []pruneItem
 		for rows.Next() {
 			var v Version
 			if err := rows.Scan(&v.ID, &v.FileID, &v.StorageID, &v.BlobPath, &v.Size, &v.MTime, &v.Checksum, &v.CreatedAt); err != nil {
-				rows.Close()
-				return errors.Join(append(errs, err)...)
+				return nil, err
 			}
-			batch = append(batch, v)
+			out = append(out, pruneItem{v.ID, func() error {
+				return s.underLock(ctx, v.StorageID, func() error { return s.removeVersion(ctx, v) })
+			}})
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return errors.Join(append(errs, err)...)
-		}
-		for _, v := range batch {
-			last = v.ID
-			if err := s.underLock(ctx, v.StorageID, func() error { return s.removeVersion(ctx, v) }); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if len(batch) < pruneBatch {
-			break
-		}
+		return out, rows.Err()
 	}
-	return errors.Join(errs...)
 }
 
-func (s *Service) pruneTrash(ctx context.Context, before int64) error {
-	var errs []error
-	for round, last := 0, int64(0); round < pruneRounds; round++ {
-		rows, err := s.DB.Query(ctx, `SELECT `+trashCols+` FROM trash WHERE deleted_at < ? AND id > ? ORDER BY id LIMIT ?`, before, last, pruneBatch)
+func (s *Service) expiredTrash(before int64) func(context.Context, int64) ([]pruneItem, error) {
+	return func(ctx context.Context, after int64) ([]pruneItem, error) {
+		rows, err := s.DB.Query(ctx, `SELECT `+trashCols+` FROM trash WHERE deleted_at < ? AND id > ? ORDER BY id LIMIT ?`, before, after, pruneBatch)
 		if err != nil {
-			return errors.Join(append(errs, err)...)
+			return nil, err
 		}
-		var batch []TrashEntry
+		defer rows.Close()
+		var out []pruneItem
 		for rows.Next() {
-			t, err := scanTrash(rows)
+			tp, err := scanTrash(rows)
 			if err != nil {
-				rows.Close()
-				return errors.Join(append(errs, err)...)
+				return nil, err
 			}
-			batch = append(batch, *t)
+			t := *tp
+			out = append(out, pruneItem{t.ID, func() error {
+				return s.underLock(ctx, t.StorageID, func() error { return s.PurgeTrash(ctx, t) })
+			}})
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return errors.Join(append(errs, err)...)
-		}
-		for _, t := range batch {
-			last = t.ID
-			if err := s.underLock(ctx, t.StorageID, func() error { return s.PurgeTrash(ctx, t) }); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if len(batch) < pruneBatch {
-			break
-		}
+		return out, rows.Err()
 	}
-	return errors.Join(errs...)
 }
 
 // underLock runs fn holding the storage's lock when the VFS has set one.

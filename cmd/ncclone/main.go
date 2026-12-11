@@ -187,7 +187,9 @@ func janitorTick(ctx context.Context, store *kv.Store, uploadDir, dataDir string
 		return
 	}
 	web.SweepThumbs(dataDir, 30*24*time.Hour)
-	if err := prune(ctx); err != nil && ctx.Err() == nil {
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Minute) // what is left waits for the next hour
+	defer cancel()
+	if err := prune(pctx); err != nil && ctx.Err() == nil {
 		slog.Warn("retention prune", "err", err)
 	}
 }

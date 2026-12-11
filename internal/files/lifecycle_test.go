@@ -423,3 +423,47 @@ func TestPruneBatchesAndSurvivesFailures(t *testing.T) {
 		t.Fatalf("%d versions remain, want only the failed one", left())
 	}
 }
+
+func TestPruneTrashBatchesAndStopsWhenBackendIsDown(t *testing.T) {
+	ctx := context.Background()
+	s, sid, uid := lifecycleService(t)
+	defer func(b, r int) { pruneBatch, pruneRounds = b, r }(pruneBatch, pruneRounds)
+	for i := 0; i < 6; i++ {
+		e := putText(t, s, sid, fmt.Sprintf("t%d.txt", i), "x")
+		if _, err := s.Trash(ctx, e, uid, e.Path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DB.Exec(ctx, `UPDATE trash SET deleted_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	left := func() int {
+		items, err := s.TrashItems(ctx, uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(items)
+	}
+
+	// Every removal fails: the walk stops after the first round and the error stays short.
+	calls := 0
+	s.Lock = func(context.Context, int64) (func(), error) { calls++; return nil, errors.New("backend down") }
+	pruneBatch, pruneRounds = 4, 10
+	err := s.Prune(ctx, 0, time.Hour)
+	if err == nil || calls != 4 || !strings.Contains(err.Error(), "1 more failures") {
+		t.Fatalf("calls=%d err=%v, want 4 calls and a counted error", calls, err)
+	}
+	if left() != 6 {
+		t.Fatalf("%d trash items remain, want 6", left())
+	}
+
+	// Healthy again: rounds of 2, at most 2 rounds, so one call removes 4 and the next the rest.
+	s.Lock = nil
+	pruneBatch, pruneRounds = 2, 2
+	if err := s.Prune(ctx, 0, time.Hour); err != nil || left() != 2 {
+		t.Fatalf("after one capped call: err=%v, %d remain, want 2", err, left())
+	}
+	if err := s.Prune(ctx, 0, time.Hour); err != nil || left() != 0 {
+		t.Fatalf("next call: err=%v, %d remain", err, left())
+	}
+}
