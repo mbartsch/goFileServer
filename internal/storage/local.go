@@ -99,7 +99,8 @@ func (l *Local) Write(ctx context.Context, p string, r io.Reader, size int64, mt
 	if err == nil && size >= 0 && n != size {
 		err = io.ErrUnexpectedEOF
 	}
-	if err == nil {
+	batch := batchFor(ctx, size)
+	if err == nil && batch == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
@@ -110,6 +111,9 @@ func (l *Local) Write(ctx context.Context, p string, r io.Reader, size int64, mt
 	}
 	if err == nil {
 		err = l.root.Rename(tmp, p)
+	}
+	if err == nil && batch != nil {
+		err = batch.add(l, p)
 	}
 	if err != nil {
 		l.root.Remove(tmp)
@@ -125,6 +129,9 @@ func (l *Local) Remove(_ context.Context, p string) error { return l.root.Remove
 func (l *Local) Rename(_ context.Context, from, to string) error { return l.root.Rename(from, to) }
 
 func (l *Local) Copy(ctx context.Context, from, to string) error {
+	if err := ctx.Err(); err != nil { // a cancelled copy stops at the next file
+		return err
+	}
 	fi, err := l.root.Stat(from)
 	if err != nil {
 		return err
@@ -136,6 +143,9 @@ func (l *Local) Copy(ctx context.Context, from, to string) error {
 		}
 		defer src.Close()
 		_, err = l.Write(ctx, to, src, fi.Size(), fi.ModTime())
+		if err == nil {
+			Report(ctx, fi.Size())
+		}
 		return err
 	}
 	if err := l.root.Mkdir(to, 0o750); err != nil {
@@ -145,10 +155,17 @@ func (l *Local) Copy(ctx context.Context, from, to string) error {
 	if err != nil {
 		return err
 	}
+	g := NewGroup(ctx)
 	for _, e := range ents {
-		if err := l.Copy(ctx, path.Join(from, e.Name), path.Join(to, e.Name)); err != nil {
-			return err
+		if g.Failed() {
+			break
+		}
+		from, to := path.Join(from, e.Name), path.Join(to, e.Name)
+		if !e.IsDir && e.Size <= SmallFile {
+			g.Go(func() error { return l.Copy(ctx, from, to) }) // small files in parallel: they are mostly latency
+		} else if err := l.Copy(ctx, from, to); err != nil {
+			g.Record(err)
 		}
 	}
-	return nil
+	return g.Wait()
 }

@@ -101,7 +101,10 @@ func userRun(ctx context.Context, us *users.Service, args []string, in io.Reader
 		if err != nil {
 			return err
 		}
-		return us.SetPassword(ctx, u.ID, pw)
+		if err := us.SetPassword(ctx, u.ID, pw); err != nil {
+			return err
+		}
+		return us.RevokeAccess(ctx, u.ID) // signs the account out of every browser and client
 	case "delete":
 		return us.Delete(ctx, u.ID)
 	case "enable":

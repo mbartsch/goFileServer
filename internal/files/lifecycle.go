@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"io/fs"
 	"path"
 	"sort"
@@ -417,6 +421,9 @@ func (s *Service) finishRestore(ctx context.Context, o operation) error {
 }
 
 func copyBetween(ctx context.Context, src storage.Backend, sp string, dst storage.Backend, dp string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	i, err := src.Stat(ctx, sp)
 	if err != nil {
 		return err
@@ -427,6 +434,9 @@ func copyBetween(ctx context.Context, src storage.Backend, sp string, dst storag
 			return err
 		}
 		_, writeErr := dst.Write(ctx, dp, f, i.Size, i.MTime)
+		if writeErr == nil {
+			storage.Report(ctx, i.Size)
+		}
 		return errors.Join(writeErr, f.Close())
 	}
 	if err := dst.Mkdir(ctx, dp); err != nil {
@@ -436,12 +446,19 @@ func copyBetween(ctx context.Context, src storage.Backend, sp string, dst storag
 	if err != nil {
 		return err
 	}
+	g := storage.NewGroup(ctx)
 	for _, k := range kids {
-		if err := copyBetween(ctx, src, path.Join(sp, k.Name), dst, path.Join(dp, k.Name)); err != nil {
-			return err
+		if g.Failed() {
+			break
+		}
+		sp, dp := path.Join(sp, k.Name), path.Join(dp, k.Name)
+		if !k.IsDir && k.Size <= storage.SmallFile {
+			g.Go(func() error { return copyBetween(ctx, src, sp, dst, dp) })
+		} else if err := copyBetween(ctx, src, sp, dst, dp); err != nil {
+			g.Record(err)
 		}
 	}
-	return nil
+	return g.Wait()
 }
 
 func (s *Service) MoveTo(ctx context.Context, src *Entry, dstSID int64, dst string, overwrite bool) (*Entry, bool, error) {
@@ -452,10 +469,21 @@ func (s *Service) CopyTo(ctx context.Context, src *Entry, dstSID int64, dst stri
 	return s.transfer(ctx, src, dstSID, dst, overwrite, false)
 }
 
-func (s *Service) transfer(ctx context.Context, src *Entry, dstSID int64, dst string, overwrite, move bool) (*Entry, bool, error) {
-	if src.Path == "" || internal(src.Path) || dst == "" || internal(dst) ||
-		(src.StorageID == dstSID && (dst == src.Path || strings.HasPrefix(dst, src.Path+"/") || strings.HasPrefix(src.Path, dst+"/"))) {
+func (s *Service) transfer(ctx context.Context, src *Entry, dstSID int64, dst string, overwrite, move bool) (e *Entry, created bool, err error) {
+	ctx, span := otel.Tracer("ncclone/files").Start(ctx, "files.transfer", trace.WithAttributes(attribute.Bool("move", move)))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "transfer failed")
+		}
+		span.End()
+	}()
+	// A storage root (a mount) can be copied to another storage, never moved.
+	if (src.Path == "" && move) || internal(src.Path) || dst == "" || internal(dst) {
 		return nil, false, ErrInvalid
+	}
+	if src.StorageID == dstSID && (src.Path == "" || dst == src.Path || strings.HasPrefix(dst, src.Path+"/") || strings.HasPrefix(src.Path, dst+"/")) {
+		return nil, false, &Reason{ErrInvalid, "an item cannot be moved or copied onto itself or into its own subfolder"}
 	}
 	if _, err := s.parentDir(ctx, dstSID, dst); err != nil {
 		return nil, false, err
@@ -501,15 +529,33 @@ func (s *Service) transfer(ctx context.Context, src *Entry, dstSID int64, dst st
 	if err := s.beginOperation(ctx, &o); err != nil {
 		return nil, false, err
 	}
+	gate, _ := ctx.Value(gateKey{}).(Gate)
+	ctx = trackTransfer(ctx, t)
+	ctx = storage.WithWorkers(ctx, copyWorkers)
+	ctx, syncs := storage.WithSyncBatch(ctx) // small files are fsynced in groups; flushed before the copy is trusted
+	if gate.Release != nil {
+		gate.Release() // the slow byte copy runs without the storage lock
+	}
 	if src.StorageID == dstSID {
 		err = srcBE.Copy(ctx, src.Path, o.stage())
 	} else {
 		err = copyBetween(ctx, srcBE, src.Path, dstBE, o.stage())
 	}
-	if err != nil {
-		return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+	var staged tree
+	if err == nil {
+		err = syncs.Flush()
 	}
-	staged, err := verifyTree(ctx, dstBE, o.stage(), o.Details.Fingerprint)
+	if err == nil {
+		staged, err = verifyTree(ctx, dstBE, o.stage(), o.Details.Fingerprint)
+	}
+	if gate.Acquire != nil {
+		if aerr := gate.Acquire(ctx); aerr != nil {
+			return nil, false, errors.Join(err, aerr, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+		}
+		if err == nil {
+			err = s.unchangedSince(ctx, srcBE, src, dstSID, dst, old, o.Details.Fingerprint)
+		}
+	}
 	if err != nil {
 		return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
 	}
@@ -527,8 +573,27 @@ func (s *Service) transfer(ctx context.Context, src *Entry, dstSID int64, dst st
 	if err := s.cleanupTransfer(ctx, o); err != nil {
 		return nil, false, err
 	}
-	e, err := s.Get(ctx, dstSID, dst)
+	e, err = s.Get(ctx, dstSID, dst)
 	return e, old == nil, err
+}
+
+// unchangedSince checks, once the lock is back, that neither the source nor the destination was touched during the copy.
+func (s *Service) unchangedSince(ctx context.Context, srcBE storage.Backend, src *Entry, dstSID int64, dst string, old *Entry, fp string) error {
+	cur, err := s.Get(ctx, dstSID, dst)
+	if err != nil && !errors.Is(err, ErrNotExist) {
+		return err
+	}
+	if (cur == nil) != (old == nil) || (cur != nil && (cur.ID != old.ID || cur.ETag != old.ETag)) {
+		return fmt.Errorf("the destination changed during the copy; try again: %w", ErrExist)
+	}
+	t, err := backendTree(ctx, srcBE, src.Path)
+	if err != nil {
+		return err
+	}
+	if fingerprint(t) != fp {
+		return &Reason{ErrInvalid, "the source changed during the copy; try again"}
+	}
+	return nil
 }
 
 func (s *Service) commitTransfer(ctx context.Context, o *operation, staged tree) error {

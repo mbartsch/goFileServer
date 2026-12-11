@@ -180,8 +180,8 @@ func (s *Service) NewAppPassword(ctx context.Context, userID int64, name string)
 
 // CheckAppPassword returns the user owning token if the login name matches (case-insensitive like Nextcloud).
 func (s *Service) CheckAppPassword(ctx context.Context, username, token string) (*User, bool) {
-	var uid, apID int64
-	err := s.DB.QueryRow(ctx, `SELECT user_id, id FROM app_passwords WHERE token_hash = ?`, hashToken(token)).Scan(&uid, &apID)
+	var uid, apID, lastUsed int64
+	err := s.DB.QueryRow(ctx, `SELECT user_id, id, last_used FROM app_passwords WHERE token_hash = ?`, hashToken(token)).Scan(&uid, &apID, &lastUsed)
 	if err != nil {
 		return nil, false
 	}
@@ -189,8 +189,23 @@ func (s *Service) CheckAppPassword(ctx context.Context, username, token string) 
 	if err != nil || u.Disabled || !strings.EqualFold(u.Username, username) {
 		return nil, false
 	}
-	s.DB.Exec(ctx, `UPDATE app_passwords SET last_used = ? WHERE id = ?`, time.Now().Unix(), apID)
+	// Every client request lands here; writing each time would queue them all behind SQLite's single writer.
+	if now := time.Now().Unix(); now-lastUsed >= 3600 {
+		s.DB.Exec(ctx, `UPDATE app_passwords SET last_used = ? WHERE id = ?`, now, apID)
+	}
 	return u, true
+}
+
+// RevokeAccess signs u out everywhere: every browser session and every app password. Used when an admin sets a new
+// password, which usually means the account was taken over.
+func (s *Service) RevokeAccess(ctx context.Context, id int64) error {
+	return s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM app_passwords WHERE user_id = ?`, id)
+		return err
+	})
 }
 
 func (s *Service) DeleteAppPassword(ctx context.Context, token string) error {

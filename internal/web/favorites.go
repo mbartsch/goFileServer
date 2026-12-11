@@ -54,5 +54,5 @@ func (h *Handler) hitFor(n *vfs.Node) searchHit {
 	if n.Entry.IsDir {
 		link = h.folderURL(n.ViewPath)
 	}
-	return searchHit{Name: n.Entry.Name, Where: "My files/" + where, SizeText: sizeText(n.Entry.Size), URL: link, IsDir: n.Entry.IsDir}
+	return searchHit{Name: n.Entry.Name, Where: "Home/" + where, SizeText: sizeText(n.Entry.Size), URL: link, IsDir: n.Entry.IsDir}
 }

@@ -150,6 +150,10 @@ func (a *Auth) Authenticate(r *http.Request) (*Identity, error) {
 			return nil, ErrNoAuth
 		}
 		uid, _ := strconv.ParseInt(v, 10, 64)
+		var owner int64 // a session whose row was deleted (admin password reset, revoke) is over
+		if err := a.Users.DB.QueryRow(ctx, `SELECT user_id FROM sessions WHERE token_hash = ?`, hash(c.Value)).Scan(&owner); err != nil || owner != uid {
+			return nil, ErrNoAuth
+		}
 		u, err := a.Users.ByID(ctx, uid)
 		if err != nil || u.Disabled {
 			return nil, ErrNoAuth
@@ -215,9 +219,12 @@ func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u *users.Use
 	if err := a.KV.Set(r.Context(), "sess:"+hash(tok), strconv.FormatInt(u.ID, 10), sessionTTL); err != nil {
 		return err
 	}
+	if err := a.recordSession(r, tok, u); err != nil {
+		a.KV.Delete(r.Context(), "sess:"+hash(tok))
+		return err
+	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: tok, Path: "/", MaxAge: int(sessionTTL.Seconds()),
 		HttpOnly: true, Secure: a.Secure, SameSite: http.SameSiteLaxMode})
-	a.recordSession(r, tok, u)
 	return nil
 }
 

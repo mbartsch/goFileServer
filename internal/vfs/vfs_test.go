@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 	"ncclone/internal/files"
 	"ncclone/internal/users"
 )
@@ -25,11 +26,7 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	d, err := db.Open("sqlite", filepath.Join(dir, "t.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	ctx := context.Background()
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -558,17 +555,17 @@ func TestActivityFeed(t *testing.T) {
 	_, _, err = f.s.Put(f.ctx, f.b, "X/new.txt", strings.NewReader("hi"), 2, 0, "", Conditions{})
 	f.must(err)
 	f.must(f.s.Delete(f.ctx, f.b, "X/new.txt", Conditions{}))
-	alice, err := f.s.Activity(f.ctx, f.a, 10, 0)
+	alice, _, err := f.s.Activity(f.ctx, f.a, 10, 0, 0, "")
 	f.must(err)
 	// newest first: bob's delete, bob's create, then alice's own share (older fixture setup events follow)
 	if len(alice) < 3 || alice[0].Kind != "deleted" || alice[0].Actor != "bob" || alice[1].Kind != "created" || alice[2].Kind != "shared" || alice[0].Path != "X/new.txt" {
 		t.Fatalf("owner feed: %+v", alice)
 	}
-	bob, _ := f.s.Activity(f.ctx, f.b, 10, 0)
+	bob, _, _ := f.s.Activity(f.ctx, f.b, 10, 0, 0, "")
 	if len(bob) != 2 || bob[0].Path != "X/new.txt" {
 		t.Fatalf("recipient feed should only hold his own actions: %+v", bob)
 	}
-	if carol, _ := f.s.Activity(f.ctx, f.c, 10, 0); len(carol) != 0 {
+	if carol, _, _ := f.s.Activity(f.ctx, f.c, 10, 0, 0, ""); len(carol) != 0 {
 		t.Fatalf("stranger sees activity: %+v", carol)
 	}
 }
@@ -646,12 +643,12 @@ func TestShareNotificationsAndExtraActivity(t *testing.T) {
 		t.Fatalf("still unread: %d", c)
 	}
 	f.must(f.s.DeleteShare(f.ctx, f.a, sh.ID))
-	feed, _ := f.s.Activity(f.ctx, f.a, 1, 0)
+	feed, _, _ := f.s.Activity(f.ctx, f.a, 1, 0, 0, "")
 	if len(feed) != 1 || feed[0].Kind != "stopped sharing" {
 		t.Fatalf("unshare not recorded: %+v", feed)
 	}
-	page1, _ := f.s.Activity(f.ctx, f.a, 2, 0)
-	page2, _ := f.s.Activity(f.ctx, f.a, 2, page1[1].ID)
+	page1, _, _ := f.s.Activity(f.ctx, f.a, 2, 0, 0, "")
+	page2, _, _ := f.s.Activity(f.ctx, f.a, 2, page1[1].ID, 0, "")
 	if len(page2) == 0 || page2[0].ID >= page1[1].ID {
 		t.Fatalf("pagination: %+v then %+v", page1, page2)
 	}
@@ -828,3 +825,156 @@ func TestReshareDiesWhenItsSourceAccessIsGone(t *testing.T) {
 		t.Fatalf("link exposes a folder moved out of the share: %v", err)
 	}
 }
+
+func TestBackgroundCopyDoesNotHoldTheStorageLock(t *testing.T) {
+	f := newFixture(t)
+	_, err := f.s.Mkdir(f.ctx, f.a, "big")
+	f.must(err)
+	_, _, err = f.s.Put(f.ctx, f.a, "big/a.txt", strings.NewReader("hello"), 5, 0, "", Conditions{})
+	f.must(err)
+	var other error
+	ctx := files.WithTransferProgress(Background(f.ctx), func(n, b int64, total bool) {
+		if !total { // a file was just copied: the lock must be free for someone else
+			done := make(chan error, 1)
+			go func() { _, err := f.s.Mkdir(f.ctx, f.a, "meanwhile"); done <- err }()
+			select {
+			case other = <-done:
+			case <-time.After(5 * time.Second):
+				other = errors.New("another request was blocked by the copy")
+			}
+		}
+	})
+	_, _, err = f.s.Copy(ctx, f.a, "big", "big2", false, Conditions{})
+	f.must(err)
+	f.must(other)
+	if _, err := f.s.Stat(f.ctx, f.a, "big2/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPathLocksOnlyBlockRelatedFiles(t *testing.T) {
+	f := newFixture(t)
+	for _, d := range []string{"a", "b"} {
+		_, err := f.s.Mkdir(f.ctx, f.a, d)
+		f.must(err)
+	}
+	_, err := f.s.Mkdir(f.ctx, f.a, "a/x")
+	f.must(err)
+	unlock, err := f.s.lockPaths(f.ctx, f.a, "a/x")
+	f.must(err)
+	defer unlock()
+	try := func(p string) error {
+		ctx, cancel := context.WithTimeout(f.ctx, 200*time.Millisecond)
+		defer cancel()
+		_, err := f.s.Mkdir(ctx, f.a, p)
+		return err
+	}
+	if err := try("b/y"); err != nil {
+		t.Fatalf("unrelated folder blocked: %v", err)
+	}
+	if err := try("a/z"); err != nil {
+		t.Fatalf("sibling blocked: %v", err)
+	}
+	if err := try("a/x/inside"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("child of the locked folder was not blocked: %v", err)
+	}
+}
+
+func TestReservationHoldsQuotaForOtherWritersOnly(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.d.Exec(f.ctx, `UPDATE users SET quota = 130 WHERE id = ?`, f.a.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"src", "dst"} {
+		_, err := f.s.Mkdir(f.ctx, f.a, d)
+		f.must(err)
+	}
+	_, _, err := f.s.Put(f.ctx, f.a, "src/big.bin", strings.NewReader(strings.Repeat("x", 60)), 60, 0, "", Conditions{})
+	f.must(err)
+	if _, err := f.s.Reserve(f.ctx, f.a, "dst", []string{"src/big.bin", "src"}, false, ""); !errors.Is(err, ErrQuota) {
+		t.Fatalf("120 bytes into 40 free: %v", err) // the file and its folder both count: 60 + 60 > 70 free
+	}
+	res, err := f.s.Reserve(f.ctx, f.a, "dst", []string{"src/big.bin"}, false, "")
+	f.must(err)
+	if f.s.Held(f.a) != 60 {
+		t.Fatalf("held %d", f.s.Held(f.a))
+	}
+	// 130 quota - 60 used - 60 held = 10 left: an upload of 11 bytes must be refused ...
+	if _, _, err := f.s.Put(f.ctx, f.a, "dst/small", strings.NewReader("0123456789a"), 11, 0, "", Conditions{}); !errors.Is(err, ErrQuota) {
+		t.Fatalf("upload ignored the reservation: %v", err)
+	}
+	// ... but the transfer that owns the reservation may use it
+	if _, _, err := f.s.Copy(res.With(f.ctx), f.a, "src/big.bin", "dst/big.bin", false, Conditions{}); err != nil {
+		t.Fatalf("the owner of the reservation was refused: %v", err)
+	}
+	res.Done()
+	if f.s.Held(f.a) != 0 {
+		t.Fatalf("held after done: %d", f.s.Held(f.a))
+	}
+	if _, _, err := f.s.Put(f.ctx, f.a, "dst/small", strings.NewReader("0123456789"), 10, 0, "", Conditions{}); err != nil {
+		t.Fatalf("upload after release: %v", err)
+	}
+}
+
+func TestActivitySearchStopsAtItsWindow(t *testing.T) {
+	f := newFixture(t)
+	old := activitySearchWindow
+	activitySearchWindow = 5
+	t.Cleanup(func() { activitySearchWindow = old })
+	for _, d := range []string{"needle", "a", "b", "c", "d", "e", "f", "g"} {
+		_, err := f.s.Mkdir(f.ctx, f.a, d)
+		f.must(err)
+	}
+	got, stop, err := f.s.Activity(f.ctx, f.a, 10, 0, 0, "needle")
+	f.must(err)
+	if len(got) != 0 || stop == 0 {
+		t.Fatalf("first window: %d rows, stop %d", len(got), stop)
+	}
+	got, _, err = f.s.Activity(f.ctx, f.a, 10, stop, 0, "needle")
+	f.must(err)
+	if len(got) != 1 || got[0].Path != "needle" {
+		t.Fatalf("continued search: %+v", got)
+	}
+}
+
+func TestReserveCountsConflictPolicy(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.d.Exec(f.ctx, `UPDATE users SET quota = 100 WHERE id = ?`, f.a.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.s.Mkdir(f.ctx, f.a, "dst")
+	f.must(err)
+	put := func(p string, n int) {
+		_, _, err := f.s.Put(f.ctx, f.a, p, strings.NewReader(strings.Repeat("x", n)), int64(n), 0, "", Conditions{})
+		f.must(err)
+	}
+	put("big.bin", 40)
+	put("dst/big.bin", 30) // 70 used, 30 free
+	for conflict, want := range map[string]int64{"replace": 10, "skip": 0, "rename": -1} {
+		res, err := f.s.Reserve(f.ctx, f.a, "dst", []string{"big.bin"}, false, conflict)
+		if want < 0 {
+			if !errors.Is(err, ErrQuota) {
+				t.Fatalf("rename needs 40 of 30 free: %v", err)
+			}
+			continue
+		}
+		f.must(err)
+		if f.s.Held(f.a) != want {
+			t.Fatalf("%s holds %d, want %d", conflict, f.s.Held(f.a), want)
+		}
+		res.Done()
+	}
+	// a folder replacing a file holds what it adds, not nothing: 40-byte folder over the 30-byte file = 10
+	f.must(f.s.Delete(f.ctx, f.a, "big.bin", Conditions{}))
+	_, err = f.s.Mkdir(f.ctx, f.a, "big.bin")
+	f.must(err)
+	put("big.bin/in", 40)
+	res, err := f.s.Reserve(f.ctx, f.a, "dst", []string{"big.bin"}, false, "replace")
+	f.must(err)
+	if f.s.Held(f.a) != 10 {
+		t.Fatalf("folder over file holds %d, want 10", f.s.Held(f.a))
+	}
+	res.Done()
+}
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

@@ -288,12 +288,13 @@ func (s *S3) Copy(ctx context.Context, from, to string) error {
 	}
 	for _, k := range keys {
 		// shortcut: single CopyObject call, limited to 5 GiB per object; use ComposeObject if larger files appear.
-		_, err := s.c.CopyObject(ctx,
+		info, err := s.c.CopyObject(ctx,
 			minio.CopyDestOptions{Bucket: s.bucket, Object: tk + strings.TrimPrefix(k, fk)},
 			minio.CopySrcOptions{Bucket: s.bucket, Object: k})
 		if err != nil {
 			return err
 		}
+		Report(ctx, info.Size)
 	}
 	return nil
 }

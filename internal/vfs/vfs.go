@@ -54,6 +54,8 @@ type Service struct {
 	// TempDir holds the temporary copy of each upload body while it is checked; empty = the files data dir.
 	TempDir string
 	locks   lockTable
+	// reserved is quota held by running transfers (reserve.go).
+	reserved reservations
 	// refreshed: when the last Refresh reconcile of a folder began; guarded by refreshMu.
 	refreshMu sync.Mutex
 	refreshed map[int64]time.Time
@@ -395,6 +397,15 @@ func (s *Service) destination(ctx context.Context, u *users.User, p string) (*No
 func physicalChild(par *Node, p string) string { return path.Join(par.Entry.Path, path.Base(p)) }
 
 func (s *Service) remaining(ctx context.Context, sid, previous int64) (int64, error) {
+	r, err := s.rawRemaining(ctx, sid, previous)
+	if err != nil || r == -1 {
+		return r, err
+	}
+	// space held by other transfers is not available; a transfer's own hold is
+	return r - s.held(sid) + own(ctx, sid), nil
+}
+
+func (s *Service) rawRemaining(ctx context.Context, sid, previous int64) (int64, error) {
 	owner, err := s.storageOwner(ctx, sid)
 	if err != nil {
 		return -1, err
@@ -651,6 +662,9 @@ func (s *Service) Delete(ctx context.Context, u *users.User, p string, cond Cond
 	return err
 }
 
+// forbid is ErrForbidden with the reason, so WebDAV and the web UI can tell the user why.
+func forbid(reason string) error { return &files.Reason{Err: ErrForbidden, Text: reason} }
+
 func (s *Service) transfer(ctx context.Context, u *users.User, src, dst string, overwrite, move bool, cond Conditions) (*Node, bool, error) {
 	n, err := s.stat(ctx, u, src)
 	if err != nil {
@@ -663,18 +677,25 @@ func (s *Service) transfer(ctx context.Context, u *users.User, src, dst string, 
 	if err != nil {
 		return nil, false, err
 	}
-	if src == "" || contains || n.MountRoot || n.Permissions&Read == 0 {
-		return nil, false, ErrForbidden
+	// A mount root can be copied (its content lands in the destination), but not moved; a folder holding mounts can do neither.
+	if src == "" || (contains && !n.MountRoot) || (move && n.MountRoot) {
+		if move {
+			return nil, false, forbid("this item is, or contains, a mount, group folder or share root, which cannot be moved (copy it instead)")
+		}
+		return nil, false, forbid("this folder contains a mount, group folder or share root, which cannot be copied with it")
+	}
+	if n.Permissions&Read == 0 {
+		return nil, false, forbid("you cannot read this item")
 	}
 	if move && n.Permissions&Delete == 0 {
-		return nil, false, ErrForbidden
+		return nil, false, forbid("you cannot remove this item from its folder (it is read-only for you); copy it instead")
 	}
 	par, old, err := s.destination(ctx, u, dst)
 	if err != nil {
 		return nil, false, err
 	}
 	if par.Permissions&Create == 0 {
-		return nil, false, ErrForbidden
+		return nil, false, forbid("the destination folder is read-only for you")
 	}
 	previous := int64(0)
 	if old != nil {
@@ -682,7 +703,7 @@ func (s *Service) transfer(ctx context.Context, u *users.User, src, dst string, 
 			return nil, false, ErrPrecondition
 		}
 		if old.Permissions&Delete == 0 {
-			return nil, false, ErrForbidden
+			return nil, false, forbid("an item with this name already exists at the destination and you cannot replace it")
 		}
 		previous = old.Entry.Size
 	}
@@ -708,12 +729,43 @@ func (s *Service) transfer(ctx context.Context, u *users.User, src, dst string, 
 	return got, created, err
 }
 
+type backgroundKey struct{}
+
+// Background marks a transfer as one that may release the storage lock while its bytes are copied, so a
+// large copy does not freeze every other request on that storage. Use it for jobs, not for DAV requests.
+func Background(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundKey{}, true)
+}
+
+// unlockedCopy returns ctx (with a files.Gate when Background was set) and an idempotent release for the lock.
+func (s *Service) unlockedCopy(ctx context.Context, u *users.User, unlock func(), src, dst string) (context.Context, func()) {
+	held := true
+	release := func() {
+		if held {
+			held = false
+			unlock()
+		}
+	}
+	if ctx.Value(backgroundKey{}) == nil {
+		return ctx, release
+	}
+	return files.WithGate(ctx, files.Gate{Release: release, Acquire: func(c context.Context) error {
+		again, err := s.lockPaths(c, u, src, dst)
+		if err != nil {
+			return err
+		}
+		unlock, held = again, true
+		return nil
+	}}), release
+}
+
 func (s *Service) Move(ctx context.Context, u *users.User, src, dst string, overwrite bool, cond Conditions) (*Node, bool, error) {
 	unlock, lerr := s.lockPaths(ctx, u, src, dst)
 	if lerr != nil {
 		return nil, false, lerr
 	}
-	defer unlock()
+	ctx, release := s.unlockedCopy(ctx, u, unlock, src, dst)
+	defer release()
 	u, err := s.principal(ctx, u)
 	if err != nil {
 		return nil, false, err
@@ -729,7 +781,8 @@ func (s *Service) Copy(ctx context.Context, u *users.User, src, dst string, over
 	if lerr != nil {
 		return nil, false, lerr
 	}
-	defer unlock()
+	ctx, release := s.unlockedCopy(ctx, u, unlock, src, dst)
+	defer release()
 	u, err := s.principal(ctx, u)
 	if err != nil {
 		return nil, false, err

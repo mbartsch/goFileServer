@@ -4,12 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"ncclone/internal/config"
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 )
 
 // The hourly janitor round must really remove expired trash (retention.trash_days).
@@ -22,11 +21,7 @@ func TestJanitorPrunesExpiredTrash(t *testing.T) {
 	defer srv.Close()
 	cfg := &config.Config{BaseURL: srv.URL, DataDir: dir}
 	cfg.Retention.TrashDays = 1
-	d, err := db.Open("sqlite", filepath.Join(dir, "t.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
+	d := dbtest.Open(t)
 	ap, err := newServer(context.Background(), cfg, d)
 	if err != nil {
 		t.Fatal(err)
@@ -72,3 +67,5 @@ func TestWebBodiesAreLimitedButDAVIsNot(t *testing.T) {
 		}
 	}
 }
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

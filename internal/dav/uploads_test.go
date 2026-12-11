@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"ncclone/internal/auth"
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 	"ncclone/internal/files"
 	"ncclone/internal/users"
 	"ncclone/internal/vfs"
@@ -21,11 +21,7 @@ import (
 func uploadHandler(t *testing.T) (*Handler, *users.User) {
 	t.Helper()
 	dir := t.TempDir()
-	d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	ctx := context.Background()
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -195,3 +191,5 @@ func TestParallelChunksCannotOverflowStagingCap(t *testing.T) {
 		t.Fatalf("the overflowing chunk was kept: %v", err)
 	}
 }
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

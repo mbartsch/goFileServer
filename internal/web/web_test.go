@@ -9,12 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"ncclone/internal/auth"
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 	"ncclone/internal/files"
 	"ncclone/internal/kv"
 	"ncclone/internal/users"
@@ -34,11 +33,7 @@ type browserEnv struct {
 func browserServer(t *testing.T, prefix string) *browserEnv {
 	t.Helper()
 	dir := t.TempDir()
-	d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	ctx := context.Background()
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -158,7 +153,7 @@ func TestBrowserFilenamesAreEscaped(t *testing.T) {
 	const name = `<img src=x onerror=alert(1)> & "quoted".txt`
 	w := httptest.NewRecorder()
 	render(w, "home.html", map[string]any{
-		"User": &users.User{DisplayName: "Alice"}, "Crumbs": []breadcrumb{{Name: "My files", URL: "/", Current: true}},
+		"User": &users.User{DisplayName: "Alice"}, "Crumbs": []breadcrumb{{Name: "Home", URL: "/", Current: true}},
 		"Items": []fileItem{{Entry: &files.Entry{Name: name, ETag: "etag"}, URL: "/safe", DAVURL: "/safe"}},
 	})
 	body := w.Body.String()
@@ -263,3 +258,5 @@ func TestPagesSendSecurityHeaders(t *testing.T) {
 		t.Fatal("an inline script would be blocked by the CSP")
 	}
 }
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

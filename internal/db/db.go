@@ -13,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/XSAM/otelsql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"go.opentelemetry.io/otel/attribute"
 	_ "modernc.org/sqlite"
 )
 
@@ -35,13 +37,13 @@ func Open(driver, dsn string) (*DB, error) {
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Set("_txlock", "immediate") // take the write lock at BEGIN, avoids upgrade deadlocks
-		raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dsn)+"?"+q.Encode())
+		raw, err := traced("sqlite", "file:"+filepath.ToSlash(dsn)+"?"+q.Encode())
 		if err != nil {
 			return nil, err
 		}
 		d = &DB{DB: raw}
 	case "postgres":
-		raw, err := sql.Open("pgx", dsn)
+		raw, err := traced("pgx", dsn)
 		if err != nil {
 			return nil, err
 		}
@@ -54,6 +56,23 @@ func Open(driver, dsn string) (*DB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+// traced opens the database through otelsql: every query becomes a span and the pool reports db.client metrics.
+// It costs next to nothing while no OpenTelemetry exporter is configured. Statements are recorded with their '?'
+// placeholders and no argument values, so no user data reaches the traces.
+func traced(driver, dsn string) (*sql.DB, error) {
+	system := map[string]string{"sqlite": "sqlite", "pgx": "postgresql"}[driver]
+	attrs := otelsql.WithAttributes(attribute.String("db.system", system))
+	raw, err := otelsql.Open(driver, dsn, attrs)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := otelsql.RegisterDBStatsMetrics(raw, attrs); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	return raw, nil
 }
 
 // rebind turns ? into $1, $2… for Postgres. Queries never contain literal '?'.

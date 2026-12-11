@@ -17,14 +17,15 @@ type SessionInfo struct {
 	Current   bool
 }
 
-func (a *Auth) recordSession(r *http.Request, tok string, u *users.User) {
+func (a *Auth) recordSession(r *http.Request, tok string, u *users.User) error {
 	ua := r.UserAgent()
 	if len(ua) > 200 {
 		ua = ua[:200]
 	}
-	// Failing to record only hides the session from the list; the login itself is already valid.
-	a.Users.DB.Exec(r.Context(), `INSERT INTO sessions (token_hash, user_id, created_at, ip, user_agent) VALUES (?, ?, ?, ?, ?)`,
+	// The row is required: Authenticate accepts a session only while it exists, so deleting it signs the browser out.
+	_, err := a.Users.DB.Exec(r.Context(), `INSERT INTO sessions (token_hash, user_id, created_at, ip, user_agent) VALUES (?, ?, ?, ?, ?)`,
 		hash(tok), u.ID, time.Now().Unix(), a.ClientIP(r), ua)
+	return err
 }
 
 // Sessions lists u's live browser sessions; rows whose kv entry has expired are dropped.

@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 	"ncclone/internal/storage"
 )
 
@@ -19,11 +19,7 @@ func lifecycleService(t *testing.T) (*Service, int64, int64) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -261,6 +257,39 @@ func TestCrossStorageMoveKeepsIDsAndCopyGetsNewIDs(t *testing.T) {
 	}
 }
 
+func TestCopyStorageRootToAnotherStorage(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	var dstSID int64
+	if err := s.DB.InTx(ctx, func(tx *db.Tx) error {
+		var err error
+		dstSID, err = s.CreateHome(ctx, tx, "other")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putText(t, s, sid, "note.txt", "mounted")
+	root, err := s.Get(ctx, sid, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CopyTo(ctx, root, dstSID, "copy", false); err != nil {
+		t.Fatalf("copy root: %v", err)
+	}
+	if got := readText(t, s, dstSID, "copy/note.txt"); got != "mounted" {
+		t.Fatalf("copy contents %q", got)
+	}
+	if _, err := s.Get(ctx, dstSID, "copy/.ncc"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("internal folder was copied: %v", err)
+	}
+	if _, _, err := s.CopyTo(ctx, root, sid, "inside", false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("copy into itself: %v", err)
+	}
+	if _, _, err := s.MoveTo(ctx, root, dstSID, "moved", false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("move root: %v", err)
+	}
+}
+
 func TestTransferOverwritePreservesPreviousDestinationVersions(t *testing.T) {
 	ctx := context.Background()
 	s, sid, _ := lifecycleService(t)
@@ -467,3 +496,100 @@ func TestPruneTrashBatchesAndStopsWhenBackendIsDown(t *testing.T) {
 		t.Fatalf("next call: err=%v, %d remain", err, left())
 	}
 }
+
+func TestTransferReportsFileProgress(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	if _, err := s.Mkdir(ctx, sid, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	putText(t, s, sid, "docs/a.txt", "12345")
+	putText(t, s, sid, "docs/b.txt", "123")
+	var files, bytes, totalFiles, totalBytes int64
+	pctx := WithTransferProgress(ctx, func(n, b int64, total bool) {
+		if total {
+			totalFiles, totalBytes = totalFiles+n, totalBytes+b
+		} else {
+			files, bytes = files+n, bytes+b
+		}
+	})
+	src, err := s.Get(ctx, sid, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CopyTo(pctx, src, sid, "copy", false); err != nil {
+		t.Fatal(err)
+	}
+	if totalFiles != 2 || totalBytes != 8 || files != 2 || bytes != 8 {
+		t.Fatalf("progress: total %d/%d done %d/%d", totalFiles, totalBytes, files, bytes)
+	}
+}
+
+func TestCancelledCopyLeavesNothingBehind(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	if _, err := s.Mkdir(ctx, sid, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	putText(t, s, sid, "docs/a.txt", "1")
+	putText(t, s, sid, "docs/b.txt", "2")
+	cctx, cancel := context.WithCancel(ctx)
+	pctx := WithTransferProgress(cctx, func(n, b int64, total bool) {
+		if !total {
+			cancel() // cancel after the first file
+		}
+	})
+	src, _ := s.Get(ctx, sid, "docs")
+	if _, _, err := s.CopyTo(pctx, src, sid, "copy", false); err == nil {
+		t.Fatal("cancelled copy succeeded")
+	}
+	if _, err := s.Get(ctx, sid, "copy"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("partial copy visible: %v", err)
+	}
+	be, _ := s.Backend(ctx, sid)
+	if left, _ := be.List(ctx, storage.Internal+"/tmp"); len(left) != 0 {
+		t.Fatalf("staging left behind: %v", left)
+	}
+	var n int
+	if err := s.DB.QueryRow(ctx, `SELECT COUNT(*) FROM file_operations`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("operation not forgotten: %d %v", n, err)
+	}
+}
+
+func TestParallelCopyOfManySmallFiles(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	var dstSID int64
+	if err := s.DB.InTx(ctx, func(tx *db.Tx) error {
+		var err error
+		dstSID, err = s.CreateHome(ctx, tx, "other")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"big", "big/sub"} {
+		if _, err := s.Mkdir(ctx, sid, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 150; i++ {
+		dir := []string{"big", "big/sub"}[i%2]
+		putText(t, s, sid, fmt.Sprintf("%s/f%03d.txt", dir, i), fmt.Sprintf("content-%d", i))
+	}
+	src, _ := s.Get(ctx, sid, "big")
+	for _, target := range []int64{sid, dstSID} { // same storage and across storages
+		name := fmt.Sprintf("copy%d", target)
+		if _, _, err := s.CopyTo(ctx, src, target, name, false); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 150; i++ {
+			dir := []string{"big", "big/sub"}[i%2]
+			rel := fmt.Sprintf("%s/f%03d.txt", strings.TrimPrefix(dir, "big"), i)
+			if got := readText(t, s, target, name+strings.Replace(rel, "//", "/", 1)); got != fmt.Sprintf("content-%d", i) {
+				t.Fatalf("file %d in %s: %q", i, name, got)
+			}
+		}
+	}
+}
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

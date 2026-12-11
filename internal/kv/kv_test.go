@@ -4,22 +4,17 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 )
 
 func TestStores(t *testing.T) {
 	ctx := context.Background()
 	backends := map[string]func(t *testing.T) *Store{
 		"db": func(t *testing.T) *Store {
-			d, err := db.Open("sqlite", filepath.Join(t.TempDir(), "kv.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { d.Close() })
+			d := dbtest.Open(t)
 			if err := d.Migrate(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -91,3 +86,5 @@ func TestStores(t *testing.T) {
 		})
 	}
 }
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

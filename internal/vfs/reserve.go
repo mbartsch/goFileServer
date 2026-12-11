@@ -1,0 +1,121 @@
+package vfs
+
+import (
+	"context"
+	"path"
+	"sync"
+
+	"ncclone/internal/users"
+)
+
+// A Reservation holds quota for a background transfer from the moment it starts, so uploads and other
+// transfers cannot use the space it is about to fill. remaining() subtracts the reservations of a storage;
+// the transfer that owns one gets its own bytes added back, and gives them back as its items finish.
+type Reservation struct {
+	s     *Service
+	sid   int64
+	mu    sync.Mutex
+	bytes int64
+}
+
+type reservations struct {
+	mu    sync.Mutex
+	bytes map[int64]int64 // storage id -> bytes held
+}
+
+type reservationKey struct{}
+
+func (s *Service) held(sid int64) int64 {
+	s.reserved.mu.Lock()
+	defer s.reserved.mu.Unlock()
+	return s.reserved.bytes[sid]
+}
+
+// Held is how many bytes in-flight transfers hold on a storage (shown next to the usage bar).
+func (s *Service) Held(u *users.User) int64 { return s.held(u.HomeStorageID) }
+
+func (s *Service) adjust(sid, delta int64) {
+	s.reserved.mu.Lock()
+	defer s.reserved.mu.Unlock()
+	if s.reserved.bytes == nil {
+		s.reserved.bytes = map[int64]int64{}
+	}
+	if s.reserved.bytes[sid] += delta; s.reserved.bytes[sid] <= 0 {
+		delete(s.reserved.bytes, sid)
+	}
+}
+
+// Reserve checks that the sources fit in the destination folder and holds that space. Moves inside one storage need
+// none. conflict is the job's policy for names that already exist: "replace" credits the file it replaces, "skip"
+// (or "") needs nothing for such an item, "rename" needs the full size. It returns ErrQuota when they do not fit.
+// The caller must Done the reservation.
+func (s *Service) Reserve(ctx context.Context, u *users.User, dstDir string, srcs []string, move bool, conflict string) (*Reservation, error) {
+	par, err := s.Stat(ctx, u, dstDir)
+	if err != nil {
+		return nil, err
+	}
+	sid := par.Entry.StorageID
+	var need int64
+	for _, p := range srcs {
+		n, err := s.Stat(ctx, u, p)
+		if err != nil {
+			continue // a vanished item fails on its own later
+		}
+		if move && n.Entry.StorageID == sid {
+			continue
+		}
+		size := n.Entry.Size
+		if old, err := s.Stat(ctx, u, path.Join(dstDir, path.Base(p))); err == nil {
+			switch {
+			case conflict == "replace" && !old.Entry.IsDir:
+				size = max(0, size-old.Entry.Size) // the replaced file's bytes are freed (a folder replacing a file needs the rest)
+			case conflict == "" || conflict == "skip", conflict == "replace": // skipped (a folder is never replaced)
+				size = 0
+			}
+		}
+		need += size
+	}
+	avail, err := s.remaining(ctx, sid, 0)
+	if err != nil {
+		return nil, err
+	}
+	if avail != -1 && need > avail {
+		return nil, ErrQuota
+	}
+	s.adjust(sid, need)
+	return &Reservation{s: s, sid: sid, bytes: need}, nil
+}
+
+// With makes transfers started with the returned context count this reservation as their own.
+func (r *Reservation) With(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reservationKey{}, r)
+}
+
+// Release gives back up to n bytes (an item finished, so its bytes are now real usage).
+func (r *Reservation) Release(n int64) {
+	r.mu.Lock()
+	n = min(n, r.bytes)
+	r.bytes -= n
+	r.mu.Unlock()
+	r.s.adjust(r.sid, -n)
+}
+
+// Done gives back whatever is left.
+func (r *Reservation) Done() {
+	r.mu.Lock()
+	n := r.bytes
+	r.bytes = 0
+	r.mu.Unlock()
+	r.s.adjust(r.sid, -n)
+}
+
+// own is how many bytes of the reservation in ctx (if any) sit on sid.
+func own(ctx context.Context, sid int64) int64 {
+	r, _ := ctx.Value(reservationKey{}).(*Reservation)
+	if r == nil || r.sid != sid {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bytes
+}

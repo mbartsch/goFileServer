@@ -159,7 +159,11 @@ func fail(w http.ResponseWriter, r *http.Request, err error) {
 	if code == http.StatusInternalServerError {
 		slog.Error("dav", "method", r.Method, "path", r.URL.Path, "err", err)
 	}
-	http.Error(w, http.StatusText(code), code)
+	msg := http.StatusText(code)
+	if m := files.UserMessage(err); m != "" && code == http.StatusForbidden { // fixed texts only, never a joined system error
+		msg = m
+	}
+	http.Error(w, msg, code)
 }
 
 func (h *Handler) lookup(w http.ResponseWriter, r *http.Request, u *users.User, p string) *vfs.Node {

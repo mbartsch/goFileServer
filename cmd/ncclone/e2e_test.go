@@ -16,15 +16,18 @@ import (
 	"testing"
 
 	"ncclone/internal/config"
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 )
 
 // TestClientFlow drives the server the way the Nextcloud desktop client does.
-// Runs on SQLite; also on Postgres when NCCLONE_TEST_PG holds a DSN to an empty database.
+// Runs on SQLite; also on Postgres when NCCLONE_TEST_PG holds a test DSN.
 func TestClientFlow(t *testing.T) {
-	t.Run("sqlite", func(t *testing.T) { clientFlow(t, "sqlite", "") })
-	if dsn := os.Getenv("NCCLONE_TEST_PG"); dsn != "" {
-		t.Run("postgres", func(t *testing.T) { clientFlow(t, "postgres", dsn) })
+	t.Run("sqlite", func(t *testing.T) {
+		t.Setenv("NCCLONE_TEST_PG", "")
+		clientFlow(t)
+	})
+	if os.Getenv("NCCLONE_TEST_PG") != "" {
+		t.Run("postgres", clientFlow)
 	}
 }
 
@@ -84,11 +87,8 @@ func (e *env) propfind(path, depth string) string {
 	return e.expect(e.do("PROPFIND", davRoot+path, nil, "Depth", depth), http.StatusMultiStatus)
 }
 
-func clientFlow(t *testing.T, driver, dsn string) {
+func clientFlow(t *testing.T) {
 	dir := t.TempDir()
-	if driver == "sqlite" {
-		dsn = filepath.Join(dir, "test.db")
-	}
 	t.Setenv("NCCLONE_ADMIN_USER", "admin")
 	t.Setenv("NCCLONE_ADMIN_PASSWORD", "correct-horse-battery")
 
@@ -96,12 +96,7 @@ func clientFlow(t *testing.T, driver, dsn string) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.ServeHTTP(w, r) }))
 	defer srv.Close()
 	cfg := &config.Config{BaseURL: srv.URL, DataDir: dir}
-	cfg.Database.Driver, cfg.Database.DSN = driver, dsn
-	d, err := db.Open(driver, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
+	d := dbtest.Open(t)
 	ap, err := newServer(context.Background(), cfg, d)
 	if err != nil {
 		t.Fatal(err)
@@ -293,6 +288,9 @@ func clientFlow(t *testing.T, driver, dsn string) {
 	e.expect(e.do("PUT", davRoot+"/.ncc/x", strings.NewReader("x")), 403)                    // reserved folder
 	e.expect(e.do("PROPFIND", "/remote.php/dav/files/someoneelse/", nil, "Depth", "0"), 404) // other user's tree
 	e.expect(e.do("PROPFIND", davRoot+"/", nil, "Depth", "infinity"), 403)
+	if err := os.WriteFile(filepath.Join(dir, "test.db"), []byte("must not be downloadable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	e.expect(e.do("GET", davRoot+"/..%2f..%2ftest.db", nil), 404)
 	e.expect(e.do("MOVE", davRoot+"/docs", nil, dst, srv.URL+davRoot+"/docs/inner"), 403) // into itself
 	saved := e.pass

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"ncclone/internal/auth"
 	"ncclone/internal/users"
@@ -141,16 +143,44 @@ func (h *Handler) activityPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, h.basePath()+"/login?next="+url.QueryEscape(h.basePath()+"/activity"), http.StatusSeeOther)
 		return
 	}
-	const page = 50
+	const page = 100
 	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	list, err := h.FS.Activity(r.Context(), id.User, page+1, before)
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(q) > 200 {
+		q = q[:200]
+	}
+	list, stop, err := h.FS.Activity(r.Context(), id.User, page+1, before, after, q)
 	if err != nil {
 		http.Error(w, "could not load activity", http.StatusInternalServerError)
 		return
 	}
-	var next int64
-	if len(list) > page {
-		list, next = list[:page], list[page-1].ID
+	// Older and Newer are the ids just past the rows shown (0 = no such page). The extra row fetched to detect
+	// another page is the oldest one when paging back from the newest, the newest one when paging forward.
+	// A search that stopped at its read limit (stop) continues from where it stopped, even with few or no rows.
+	var next, prev int64
+	if after > 0 {
+		if len(list) > page {
+			list, prev = list[len(list)-page:], list[len(list)-page].ID
+		} else {
+			prev = stop
+		}
+		next = after + 1 // the row we came from is older than these
+		if len(list) > 0 {
+			next = list[len(list)-1].ID
+		}
+	} else {
+		if len(list) > page {
+			list, next = list[:page], list[page-1].ID
+		} else {
+			next = stop
+		}
+		if before > 0 {
+			prev = before - 1
+			if len(list) > 0 {
+				prev = list[0].ID
+			}
+		}
 	}
 	rows := make([]activityRow, 0, len(list))
 	for _, e := range list {
@@ -158,9 +188,9 @@ func (h *Handler) activityPage(w http.ResponseWriter, r *http.Request) {
 		if e.Actor == id.User.Username {
 			who = "You"
 		}
-		rows = append(rows, activityRow{When: when(e.At), Who: who, What: e.Kind, Path: "My files/" + e.Path})
+		rows = append(rows, activityRow{When: time.Unix(e.At, 0).UTC().Format("02 Jan 2006, 15:04:05"), Who: who, What: e.Kind, Path: "Home/" + e.Path})
 	}
-	h.render(w, "activity.html", map[string]any{"Active": "activity", "User": id.User, "Rows": rows, "Next": next})
+	h.render(w, "activity.html", map[string]any{"Active": "activity", "User": id.User, "Rows": rows, "Next": next, "Prev": prev, "Q": q})
 }
 
 type notificationRow struct {

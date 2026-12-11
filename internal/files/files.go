@@ -29,6 +29,25 @@ var (
 	ErrInvalid  = errors.New("invalid operation") // e.g. move into own subtree, delete root
 )
 
+// Reason is an error with a fixed explanation that is safe to show users (no paths, no system errors).
+// Only the text of a Reason reaches a client; anything joined to it (a failed rollback, say) stays in the log.
+type Reason struct {
+	Err  error // the sentinel it explains, e.g. ErrInvalid or vfs.ErrForbidden
+	Text string
+}
+
+func (r *Reason) Error() string { return r.Err.Error() + ": " + r.Text }
+func (r *Reason) Unwrap() error { return r.Err }
+
+// UserMessage returns the user-safe message of err ("permission denied: ..."), or "" when it carries no Reason.
+func UserMessage(err error) string {
+	var r *Reason
+	if errors.As(err, &r) {
+		return r.Error()
+	}
+	return ""
+}
+
 type Entry struct {
 	ID, StorageID, ParentID int64 // ParentID 0 for the storage root
 	Path, Name              string

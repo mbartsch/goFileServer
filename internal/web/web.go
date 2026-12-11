@@ -50,6 +50,7 @@ type Handler struct {
 	// Thumbnail retry timing; 0 = 4 hours and 24 hours.
 	ThumbRetryAfter, ThumbGiveUpAfter time.Duration
 	thumbFlight                       singleflight.Group
+	jobs                              jobSet
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -61,6 +62,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerSearch(mux)
 	h.registerFavorites(mux)
 	h.registerThumbs(mux)
+	h.registerJobs(mux)
 	mux.HandleFunc("GET /login", h.loginPage)
 	mux.HandleFunc("POST /login", h.login)
 	mux.HandleFunc("POST /logout", h.logout)
@@ -185,7 +187,7 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = dir
-	crumbs := []breadcrumb{{Name: "My files", URL: h.folderURL("")}}
+	crumbs := []breadcrumb{{Name: "Home", URL: h.folderURL("")}}
 	if p != "" {
 		parts := strings.Split(p, "/")
 		for i, name := range parts {
@@ -204,7 +206,8 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		e := k.Entry
 		item := fileItem{Entry: e, ViewPath: k.ViewPath, DAVURL: davRoot + escapePath(k.ViewPath), SizeText: sizeText(e.Size),
 			Modified:  time.Unix(e.MTime, 0).UTC().Format("02 Jan 2006, 15:04"),
-			Timestamp: time.Unix(e.MTime, 0).UTC().Format(time.RFC3339), Favorite: favs[e.ID]}
+			Timestamp: time.Unix(e.MTime, 0).UTC().Format(time.RFC3339), Favorite: favs[e.ID],
+			NoMove: k.MountRoot || k.Permissions&vfs.Delete == 0} // mount, group folder and share roots, and read-only items
 		item.URL = item.DAVURL
 		if e.IsDir {
 			item.URL = h.folderURL(k.ViewPath)
@@ -214,6 +217,9 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{"Active": "files", "User": id.User, "BasePath": h.basePath(), "Items": items, "Crumbs": crumbs, "CurrentDAV": currentDAV, "DAVRoot": davRoot, "ViewPath": strings.Trim(p, "/")}
 	if used, quota, err := h.FS.Usage(r.Context(), id.User); err == nil {
 		data["UsedText"] = sizeText(used)
+		if held := h.FS.Held(id.User); held > 0 {
+			data["HeldText"], data["QuotaHeld"] = sizeText(held), held
+		}
 		if quota >= 0 {
 			data["QuotaText"], data["QuotaUsed"], data["QuotaMax"] = sizeText(quota), used, quota
 		}
@@ -230,7 +236,7 @@ type fileItem struct {
 	*files.Entry
 	ViewPath                                   string // path in the user's tree (Entry.Path is the physical one)
 	URL, DAVURL, SizeText, Modified, Timestamp string
-	Favorite                                   bool
+	Favorite, NoMove                           bool
 }
 
 func (h *Handler) folderURL(p string) string {

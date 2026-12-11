@@ -2,7 +2,11 @@ package vfs
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	"ncclone/internal/users"
@@ -40,22 +44,56 @@ func (s *Service) note(ctx context.Context, actor *users.User, kind, viewPath st
 	}
 }
 
-// Activity returns u's events newest first, starting below id `before` (0 = from the newest); callers fetch limit+1 to detect another page.
-func (s *Service) Activity(ctx context.Context, u *users.User, limit int, before int64) ([]ActivityEntry, error) {
-	rows, err := s.Files.DB.Query(ctx, `SELECT id, actor_name, kind, path, is_dir, created_at FROM activity WHERE user_id = ? AND (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?`, u.ID, before, before, limit)
+// activitySearchWindow caps how many rows one search page reads. A substring search cannot use an index, so without
+// it a rare term would read every row of a busy user; the page then offers to search further back.
+var activitySearchWindow = 20000 // a var only so a test can make it small
+
+// Activity returns u's events newest first. before > 0 starts below that id (older page); after > 0 returns the
+// events just above that id instead (newer page, still newest first). q keeps only events whose item, person or
+// action contains it. Callers fetch limit+1 to detect another page. A search reads at most activitySearchWindow
+// rows; when it stopped there, stop is the id to continue from (as before, or as after for a newer page), else 0.
+// Every query walks the (user_id, id) index, with a plain range so the planner can seek instead of scan.
+func (s *Service) Activity(ctx context.Context, u *users.User, limit int, before, after int64, q string) (out []ActivityEntry, stop int64, err error) {
+	where, args := "user_id = ?", []any{u.ID}
+	order, cmp := "DESC", ">="
+	if after > 0 {
+		where, args, order, cmp = where+" AND id > ?", append(args, after), "ASC", "<=" // the page just above, flipped back below
+	} else if before > 0 {
+		where, args = where+" AND id < ?", append(args, before)
+	}
+	if q != "" {
+		err := s.Files.DB.QueryRow(ctx, `SELECT id FROM activity WHERE `+where+` ORDER BY id `+order+` LIMIT 1 OFFSET ?`,
+			append(args, activitySearchWindow-1)...).Scan(&stop)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, err
+		}
+		if stop != 0 {
+			where, args = where+" AND id "+cmp+" ?", append(args, stop)
+		}
+		like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(q)) + "%"
+		where += ` AND (LOWER(path) LIKE ? ESCAPE '\' OR LOWER(actor_name) LIKE ? ESCAPE '\' OR LOWER(kind) LIKE ? ESCAPE '\')`
+		args = append(args, like, like, like)
+	}
+	rows, err := s.Files.DB.Query(ctx, `SELECT id, actor_name, kind, path, is_dir, created_at FROM activity WHERE `+where+` ORDER BY id `+order+` LIMIT ?`,
+		append(args, limit)...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []ActivityEntry
 	for rows.Next() {
 		var e ActivityEntry
 		if err := rows.Scan(&e.ID, &e.Actor, &e.Kind, &e.Path, &e.IsDir, &e.At); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if len(out) == limit {
+		stop = 0 // a full page: the caller pages by the rows themselves
+	}
+	if after > 0 {
+		slices.Reverse(out)
+	}
+	return out, stop, rows.Err()
 }
 
 // Notification is an in-app message for one user.

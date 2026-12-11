@@ -22,6 +22,7 @@ import (
 	"ncclone/internal/files"
 	"ncclone/internal/kv"
 	"ncclone/internal/ocs"
+	"ncclone/internal/telemetry"
 	"ncclone/internal/users"
 	"ncclone/internal/vfs"
 	"ncclone/internal/web"
@@ -61,12 +62,26 @@ func run(cfgPath string) error {
 		return err
 	}
 	defer d.Close()
+	shutdownTelemetry, err := telemetry.Setup(ctx)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	defer func() {
+		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := shutdownTelemetry(fctx); err != nil {
+			slog.Warn("telemetry flush", "err", err)
+		}
+	}()
 	ap, err := newServer(ctx, cfg, d)
 	if err != nil {
 		return err
 	}
 	defer ap.files.Close()
 	h, store := ap.handler, ap.kv
+	if telemetry.Enabled() {
+		h = telemetry.Middleware(h)
+	}
 	uploadDir := cfg.UploadTempDir()
 	srv := &http.Server{Addr: cfg.Listen, Handler: logRequests(h), ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute}
 	go janitor(ctx, store, uploadDir, cfg.DataDir, ap.prune)

@@ -10,18 +10,14 @@ import (
 	"strings"
 	"testing"
 
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 	"ncclone/internal/files"
 	"ncclone/internal/users"
 )
 
 func TestUserCmd(t *testing.T) {
 	dir := t.TempDir()
-	d, err := db.Open("sqlite", filepath.Join(dir, "t.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
+	d := dbtest.Open(t)
 	ctx := context.Background()
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)

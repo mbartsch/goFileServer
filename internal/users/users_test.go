@@ -3,11 +3,10 @@ package users
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 
-	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 	"ncclone/internal/files"
 )
 
@@ -15,11 +14,7 @@ func testService(t *testing.T) (*Service, context.Context) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	d, err := db.Open("sqlite", filepath.Join(dir, "users.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -248,3 +243,5 @@ func TestAdminDeleteRevokeRename(t *testing.T) {
 		t.Fatalf("deleted user still there: %v", err)
 	}
 }
+
+func TestMain(m *testing.M) { dbtest.Main(m) }

@@ -38,6 +38,8 @@ async function request(method, url, headers = {}, body) {
     throw new Error("Connection lost. Check your connection and try again.");
   }
   if (response.ok) return;
+  const reason = response.status === 403 ? (await response.text()).split(": ").slice(1).join(": ").trim() : "";
+  if (reason) throw new Error(`Not allowed: ${reason}.`);
   const messages = {
     400: "The server could not accept this name or file.",
     401: "Your session expired. Refresh this page to log in again.",
@@ -197,9 +199,14 @@ function openDeleteDialog(rows) {
 function openMoveDialog(rows) {
   targets = rows;
   moveError.hidden = true;
-  moveDest.value = "";
+  moveWhat.textContent = rows.length === 1 ? rows[0].dataset.name : `${rows.length} items`;
+  // Mounts, group folders, shares and read-only items cannot be moved, only copied.
+  const blocked = rows.filter(row => row.hasAttribute("data-nomove"));
+  const moveRadio = moveDialog.querySelector("[name=op][value=MOVE]");
+  moveRadio.disabled = blocked.length > 0;
+  moveRadio.closest("label").title = blocked.length ? `${blocked.map(row => row.dataset.name).join(", ")} cannot be moved (shared, mounted or read-only). Copy it instead.` : "";
+  moveDialog.querySelector("[name=op][value=" + (blocked.length ? "COPY" : "MOVE") + "]").checked = true;
   moveDialog.showModal();
-  moveDest.focus();
   showFolders("");
 }
 
@@ -261,47 +268,82 @@ document.querySelector("#delete-form").addEventListener("submit", async event =>
 document.querySelector("#move-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (busy || targets.length === 0) return;
-  const folders = moveDest.value.split("/").filter(Boolean);
+  // A name typed in the new-folder box is used: the folder is created first and becomes the destination.
+  if (!moveNewRow.hidden && moveNewName.value.trim() && !(await createPendingFolder())) return;
+  const folders = normalizeDest(moveDest.value).split("/").filter(Boolean);
   if (!folders.every(validName)) {
     showError(moveError, "That folder path is not valid.");
     return;
   }
   const op = new FormData(event.target).get("op");
-  const base = manager.dataset.davRoot + folders.map(encodeURIComponent).join("/") + (folders.length ? "/" : "");
   moveError.hidden = true;
-  setBusy(true, op === "COPY" ? "Copying…" : "Moving…");
-  let done = 0;
+  setBusy(true, "Starting…");
   try {
-    for (const row of targets) {
-      const destination = new URL(base + encodeURIComponent(row.dataset.name), window.location.origin).href;
-      await request(op, row.dataset.url, { "Destination": destination, "Overwrite": "F" });
-      done++;
-    }
-    window.location.reload();
+    const response = await fetch(document.querySelector("#jobs").dataset.url, {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: op === "COPY" ? "copy" : "move", dest: folders.join("/"), paths: targets.map(row => row.dataset.path), conflict: moveConflict.hidden ? "skip" : new FormData(event.target).get("conflict") })
+    });
+    if (response.status === 507) throw new Error(await response.text());
+    if (!response.ok) throw new Error(`Could not start the transfer (${response.status}).`);
+    moveDialog.close();
+    window.dispatchEvent(new Event("jobs-changed")); // the header banner takes over from here
   } catch (error) {
-    showError(moveError, `Done ${done} of ${targets.length}. ${error.message}`);
+    showError(moveError, error.message);
   } finally {
     setBusy(false);
   }
 });
 
-// Folder picker: lists the subfolders of moveDest.value over DAV; clicking one goes into it, "Up" goes back.
-const moveHere = document.querySelector("#move-here");
+// Folder picker: breadcrumb bar plus the contents of the current folder over DAV. Folders open on click; files are dimmed.
 const moveList = document.querySelector("#move-list");
-async function showFolders(folder) {
-  moveDest.value = folder;
-  moveHere.textContent = `Destination: My files${folder ? "/" + folder : ""}`;
-  const entry = (label, target) => {
-    const li = document.createElement("li");
+const moveCrumbs = document.querySelector("#move-crumbs");
+const moveGo = document.querySelector("#move-go");
+const moveWhat = document.querySelector("#move-what");
+const moveNew = document.querySelector("#move-new");
+const moveNewName = document.querySelector("#move-newname");
+const moveOp = () => new FormData(moveDialog.querySelector("form")).get("op");
+
+// Accepts "Docs/2026", "/Docs/2026", "Home/Docs/2026", or a WebDAV path or URL (…/remote.php/dav/files/<user>/Docs/2026).
+function normalizeDest(value) {
+  value = "/" + value.trim();
+  const dav = value.indexOf("/remote.php/dav/files/");
+  if (dav >= 0) { // a WebDAV path or URL: drop everything up to and including the user name
+    return value.slice(dav).split("/").filter(Boolean).slice(4).map(p => { try { return decodeURIComponent(p); } catch { return p; } }).join("/");
+  }
+  const parts = value.split("/").filter(Boolean);
+  if (parts[0] === "Home") parts.shift();
+  return parts.join("/");
+}
+
+function updateMoveButton() {
+  const n = targets.length;
+  const where = moveDest.value ? moveDest.value.split("/").pop() : "Home";
+  moveGo.textContent = `${moveOp() === "COPY" ? "Copy" : "Move"} ${n > 1 ? n + " items " : ""}to ${where}`;
+}
+
+function renderCrumbs(folder) {
+  const parts = folder ? folder.split("/") : [];
+  const items = [];
+  ["Home", ...parts].forEach((name, i) => {
+    if (i) { const sep = document.createElement("span"); sep.textContent = "›"; sep.setAttribute("aria-hidden", "true"); items.push(sep); }
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "quiet";
-    button.textContent = label;
-    button.addEventListener("click", () => showFolders(target));
-    li.append(button);
-    return li;
-  };
-  const items = folder ? [entry("↑ Up", folder.split("/").slice(0, -1).join("/"))] : [];
+    button.className = "quiet small";
+    button.textContent = name;
+    if (i === parts.length) button.setAttribute("aria-current", "location");
+    button.addEventListener("click", () => showFolders(parts.slice(0, i).join("/")));
+    items.push(button);
+  });
+  moveCrumbs.replaceChildren(...items);
+}
+
+async function showFolders(folder) {
+  moveDest.value = folder;
+  moveNewRow.hidden = true;
+  renderCrumbs(folder);
+  updateMoveButton();
+  const folders = [], fileItems = [];
+  destNames = new Map();
   try {
     const response = await fetch(manager.dataset.davRoot + folder.split("/").filter(Boolean).map(encodeURIComponent).join("/") + (folder ? "/" : ""), {
       method: "PROPFIND", credentials: "same-origin", headers: { "Depth": "1" },
@@ -312,15 +354,79 @@ async function showFolders(folder) {
       const self = decodeURIComponent(new URL(response.url).pathname).replace(/\/+$/, "");
       for (const node of xml.getElementsByTagNameNS("DAV:", "response")) {
         const href = decodeURIComponent(node.getElementsByTagNameNS("DAV:", "href")[0].textContent).replace(/\/+$/, "");
-        if (href === self || node.getElementsByTagNameNS("DAV:", "collection").length === 0) continue;
+        if (href === self) continue;
         const name = href.split("/").pop();
-        items.push(entry(`📁 ${name}`, folder ? `${folder}/${name}` : name));
+        const li = document.createElement("li");
+        destNames.set(name, node.getElementsByTagNameNS("DAV:", "collection").length > 0);
+        if (node.getElementsByTagNameNS("DAV:", "collection").length) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "quiet";
+          button.textContent = `📁 ${name}`;
+          button.addEventListener("click", () => showFolders(folder ? `${folder}/${name}` : name));
+          li.append(button);
+          folders.push(li);
+        } else { // files are shown for orientation only; a destination must be a folder
+          li.className = "muted";
+          li.textContent = `📄 ${name}`;
+          fileItems.push(li);
+        }
       }
     }
-  } catch { /* the typed path still works */ }
-  moveList.replaceChildren(...items);
+  } catch { /* the pasted path still works */ }
+  if (!folders.length && !fileItems.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "This folder is empty.";
+    fileItems.push(li);
+  }
+  moveList.replaceChildren(...folders, ...fileItems);
+  showConflicts();
 }
-moveDest.addEventListener("change", () => showFolders(moveDest.value.split("/").filter(Boolean).join("/")));
+
+// Names already present in the folder being browsed (name -> is a folder), filled by showFolders.
+let destNames = new Map();
+const moveConflict = document.querySelector("#move-conflict");
+function showConflicts() {
+  const clashes = targets.filter(row => destNames.has(row.dataset.name));
+  moveConflict.hidden = clashes.length === 0;
+  if (!clashes.length) return;
+  const names = clashes.slice(0, 3).map(row => row.dataset.name).join(", ") + (clashes.length > 3 ? ` and ${clashes.length - 3} more` : "");
+  document.querySelector("#move-conflict-text").textContent =
+    `${clashes.length} of ${targets.length} item${targets.length === 1 ? "" : "s"} already exist${clashes.length === 1 ? "s" : ""} in this folder: ${names}. What should happen to ${clashes.length === 1 ? "it" : "them"}?`;
+  const noReplace = clashes.some(row => destNames.get(row.dataset.name)); // a folder is never replaced
+  document.querySelector("#move-replace").hidden = noReplace;
+  if (noReplace && moveConflict.querySelector("[value=replace]").checked) moveConflict.querySelector("[value=skip]").checked = true;
+}
+
+moveDest.addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); showFolders(normalizeDest(moveDest.value)); }
+});
+moveDest.addEventListener("change", () => showFolders(normalizeDest(moveDest.value)));
+moveDialog.querySelectorAll("[name=op]").forEach(radio => radio.addEventListener("change", updateMoveButton));
+
+const moveNewRow = document.querySelector("#move-newrow");
+moveNew.addEventListener("click", () => { moveNewRow.hidden = false; moveNewName.value = ""; moveNewName.focus(); });
+
+// Creates the folder typed in the new-folder box inside the folder being browsed and opens it. True when it worked.
+async function createPendingFolder() {
+  const name = moveNewName.value.trim();
+  if (!validName(name)) { showError(moveError, "Use a name of 1–255 bytes without slashes."); moveNewName.focus(); return false; }
+  moveError.hidden = true;
+  try {
+    await request("MKCOL", manager.dataset.davRoot + moveDest.value.split("/").filter(Boolean).concat(name).map(encodeURIComponent).join("/"));
+    await showFolders(moveDest.value ? `${moveDest.value}/${name}` : name);
+    return true;
+  } catch (error) {
+    showError(moveError, error.message);
+    return false;
+  }
+}
+document.querySelector("#move-create").addEventListener("click", createPendingFolder);
+moveNewName.addEventListener("keydown", event => {
+  if (event.key === "Escape") { event.stopPropagation(); moveNewRow.hidden = true; return; }
+  if (event.key === "Enter") { event.preventDefault(); createPendingFolder(); }
+});
 
 // Filter and sort (current folder only; folders always stay first).
 const fileList = document.querySelector("#file-list");

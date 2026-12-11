@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"ncclone/internal/db"
+	"ncclone/internal/dbtest"
 )
 
 func TestMoveCopyRejectOverlappingTrees(t *testing.T) {
@@ -24,11 +24,7 @@ func TestMoveCopyRejectOverlappingTrees(t *testing.T) {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				ctx := context.Background()
 				dir := t.TempDir()
-				d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { d.Close() })
+				d := dbtest.Open(t)
 				if err := d.Migrate(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -95,5 +91,15 @@ func TestMoveCopyRejectOverlappingTrees(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUserMessageHidesJoinedErrors(t *testing.T) {
+	err := errors.Join(&Reason{ErrInvalid, "the source changed during the copy; try again"}, errors.New(`remove C:\data\.ncc\tmp\x: access denied`))
+	if m := UserMessage(err); m != "invalid operation: the source changed during the copy; try again" {
+		t.Fatalf("message %q", m)
+	}
+	if UserMessage(errors.New(`open C:\data\x`)) != "" {
+		t.Fatal("a plain error became a user message")
 	}
 }

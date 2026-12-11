@@ -12,7 +12,7 @@
 - Read every file in `docs/` at session start. Start with `docs/HANDOVER.md`: current state, remaining steps in order, known gaps. Design: `docs/DESIGN.md`.
 - Use graphify for any question about the codebase: if `graphify-out/` exists, query it first (`/graphify query ...`) before grepping; rebuild it (`/graphify . --update`) after large changes.
 - Run tests: `go test ./...` (Postgres: set `NCCLONE_TEST_PG`).
-- One shared `vfs.Service` instance (its per-storage locks, `vfs/locks.go`, only work as a singleton). All user-facing file operations go through `vfs`, never `files` directly.
+- One shared `vfs.Service` instance (its path locks, `vfs/locks.go`, only work as a singleton). All user-facing file operations go through `vfs`, never `files` directly.
 - Keep `docs/HANDOVER.md` always up to date: update it after every finished item, every decision and every discovered gap, before moving on, so another agent can take over at any moment (the 5-hour usage window can end without warning).
 
 ## Token policy

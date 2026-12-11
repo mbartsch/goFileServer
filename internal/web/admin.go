@@ -187,7 +187,10 @@ func (h *Handler) userUpdate(r *http.Request) error {
 		return err
 	}
 	if pw := r.FormValue("password"); pw != "" {
-		return h.Auth.Users.SetPassword(ctx, id, pw)
+		if err := h.Auth.Users.SetPassword(ctx, id, pw); err != nil {
+			return err
+		}
+		return h.Auth.Users.RevokeAccess(ctx, id) // a reset usually means a taken-over account: sign it out everywhere
 	}
 	return nil
 }

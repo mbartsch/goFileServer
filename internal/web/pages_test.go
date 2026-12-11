@@ -4,11 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -574,7 +576,7 @@ func TestSearchAcrossFolders(t *testing.T) {
 	if _, _, err := e.web.FS.Put(ctx, e.user, "deep/Report-2026.txt", strings.NewReader("x"), 1, 0, "", vfsNoCond); err != nil {
 		t.Fatal(err)
 	}
-	if p := e.request("GET", "/search?q=report", nil, true).Body.String(); !strings.Contains(p, "Report-2026.txt") || !strings.Contains(p, "My files/deep") {
+	if p := e.request("GET", "/search?q=report", nil, true).Body.String(); !strings.Contains(p, "Report-2026.txt") || !strings.Contains(p, "Home/deep") {
 		t.Fatalf("search missed a nested file: %s", p)
 	}
 	if p := e.request("GET", "/search?q=zzzz", nil, true).Body.String(); !strings.Contains(p, "Nothing found") {
@@ -706,7 +708,7 @@ func TestFavorites(t *testing.T) {
 	if w := e.request("POST", "/favorites", form("path", "dir/star.txt"), true); w.Code != http.StatusNoContent {
 		t.Fatalf("toggle on: %d", w.Code)
 	}
-	if p := e.request("GET", "/favorites", nil, true).Body.String(); !strings.Contains(p, "star.txt") || !strings.Contains(p, "My files/dir") {
+	if p := e.request("GET", "/favorites", nil, true).Body.String(); !strings.Contains(p, "star.txt") || !strings.Contains(p, "Home/dir") {
 		t.Fatalf("favorites page: %s", p)
 	}
 	if p := e.request("GET", "/?dir=dir", nil, true).Body.String(); !strings.Contains(p, `aria-pressed="true"`) {
@@ -890,5 +892,255 @@ func TestConfirmFormsDoNotUseInlineHandlers(t *testing.T) {
 		if regexp.MustCompile(`\son(submit|click|change)=`).Match(b) {
 			t.Errorf("%s has an inline event handler", f.Name())
 		}
+	}
+}
+
+func TestTransferJob(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	for _, d := range []string{"a", "dst"} {
+		if _, err := e.web.FS.Mkdir(ctx, e.user, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := `{"op":"copy","dest":"dst","paths":["a","missing"]}`
+	if w := e.request("POST", "/jobs", strings.NewReader(body), false); w.Code != http.StatusForbidden {
+		t.Fatalf("anonymous job: %d", w.Code)
+	}
+	if w := e.request("POST", "/jobs", strings.NewReader(`{"op":"rm","paths":["a"]}`), true); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad op: %d", w.Code)
+	}
+	if w := e.request("POST", "/jobs", strings.NewReader(body), true); w.Code != http.StatusOK {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	var last string
+	for i := 0; i < 100; i++ {
+		last = e.request("GET", "/jobs", nil, true).Body.String()
+		if strings.Contains(last, `"state":"failed"`) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(last, `"files_done"`) || !strings.Contains(last, `"done":2`) || !strings.Contains(last, "missing:") {
+		t.Fatalf("job result: %s", last)
+	}
+	if _, err := e.web.FS.Stat(ctx, e.user, "dst/a"); err != nil {
+		t.Fatalf("copy missing: %v", err)
+	}
+}
+
+func TestTransferJobConflicts(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	put := func(p, body string) {
+		if _, _, err := e.web.FS.Put(ctx, e.user, p, strings.NewReader(body), int64(len(body)), 0, "", vfsNoCond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.web.FS.Mkdir(ctx, e.user, "dst"); err != nil {
+		t.Fatal(err)
+	}
+	put("a.txt", "new")
+	put("dst/a.txt", "old")
+	run := func(conflict string) string {
+		body := `{"op":"copy","dest":"dst","paths":["a.txt"],"conflict":"` + conflict + `"}`
+		if w := e.request("POST", "/jobs", strings.NewReader(body), true); w.Code != http.StatusOK {
+			t.Fatalf("start: %d %s", w.Code, w.Body)
+		}
+		for i := 0; i < 100; i++ {
+			out := e.request("GET", "/jobs", nil, true).Body.String()
+			if !strings.Contains(out, `"state":"running"`) {
+				return out
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("job did not finish")
+		return ""
+	}
+	read := func(p string) string {
+		node, err := e.web.FS.Stat(ctx, e.user, p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		be, err := e.web.Files.Backend(ctx, node.Entry.StorageID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc, err := be.Open(ctx, node.Entry.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rc.Close()
+		b, _ := io.ReadAll(rc)
+		return string(b)
+	}
+	if out := run("skip"); !strings.Contains(out, `"skipped":1`) || read("dst/a.txt") != "old" {
+		t.Fatalf("skip: %s", out)
+	}
+	run("rename")
+	if read("dst/a (2).txt") != "new" || read("dst/a.txt") != "old" {
+		t.Fatal("rename did not keep both")
+	}
+	run("replace")
+	if read("dst/a.txt") != "new" {
+		t.Fatal("replace did not replace")
+	}
+}
+
+func TestActivityPaging(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	for i := 0; i < 130; i++ {
+		if _, err := e.web.FS.Mkdir(ctx, e.user, fmt.Sprintf("d%03d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := e.request("GET", "/activity", nil, true).Body.String()
+	m := regexp.MustCompile(`activity\?before=(\d+)`).FindStringSubmatch(first)
+	if m == nil || !strings.Contains(first, "Home/d129") || strings.Contains(first, "Home/d029<") {
+		t.Fatalf("first page: older link %v", m)
+	}
+	second := e.request("GET", "/activity?before="+m[1], nil, true).Body.String()
+	if !strings.Contains(second, "Home/d029") || !strings.Contains(second, "Home/d000") || strings.Contains(second, "Home/d129") {
+		t.Fatalf("second page does not hold the older rows: %s", second)
+	}
+	// Newer goes back to the first page, and the search keeps only matching rows and survives paging
+	back := regexp.MustCompile(`activity\?after=(\d+)`).FindStringSubmatch(second)
+	if back == nil {
+		t.Fatal("no Newer link on the second page")
+	}
+	again := e.request("GET", "/activity?after="+back[1], nil, true).Body.String()
+	if !strings.Contains(again, "Home/d129") || strings.Contains(again, "Home/d029<") || regexp.MustCompile(`activity\?after=`).MatchString(again) {
+		t.Fatalf("newer page: %s", again)
+	}
+	found := e.request("GET", "/activity?q=D05", nil, true).Body.String()
+	if !strings.Contains(found, "Home/d050") || strings.Contains(found, "Home/d129") || strings.Contains(found, "Home/d049") {
+		t.Fatalf("search: %s", found)
+	}
+	if none := e.request("GET", "/activity?q=zzz%25", nil, true).Body.String(); !strings.Contains(none, "Nothing matches") {
+		t.Fatalf("search without hits: %s", none)
+	}
+}
+
+func TestCancelQueuedTransfer(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	for _, d := range []string{"a", "dst"} {
+		if _, err := e.web.FS.Mkdir(ctx, e.user, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.web.jobs.mu.Lock()
+	e.web.jobs.sem = make(chan struct{}, 1)
+	e.web.jobs.mu.Unlock()
+	e.web.jobs.sem <- struct{}{} // every slot busy: the new job has to wait
+	w := e.request("POST", "/jobs", strings.NewReader(`{"op":"move","dest":"dst","paths":["a"]}`), true)
+	var j struct{ ID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &j); err != nil || j.ID == "" {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	if c := e.request("POST", "/jobs/"+j.ID+"/cancel", nil, true); c.Code != http.StatusNoContent {
+		t.Fatalf("cancel: %d", c.Code)
+	}
+	var out string
+	for i := 0; i < 100 && !strings.Contains(out, `"cancelled"`); i++ {
+		time.Sleep(20 * time.Millisecond)
+		out = e.request("GET", "/jobs", nil, true).Body.String()
+	}
+	<-e.web.jobs.sem
+	if !strings.Contains(out, `"state":"cancelled"`) || !strings.Contains(out, `"done":0`) {
+		t.Fatalf("queued job was not cancelled: %s", out)
+	}
+	if _, err := e.web.FS.Stat(ctx, e.user, "a"); err != nil {
+		t.Fatalf("source moved after cancel: %v", err)
+	}
+}
+
+func TestJobCapPerUser(t *testing.T) {
+	e := browserServer(t, "")
+	if _, err := e.web.FS.Mkdir(context.Background(), e.user, "a"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxJobsPerUser; i++ {
+		e.web.jobs.add(&job{ID: fmt.Sprint(i), State: "running", userID: e.user.ID})
+	}
+	if w := e.request("POST", "/jobs", strings.NewReader(`{"op":"copy","dest":"","paths":["a"]}`), true); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("job over the cap: %d", w.Code)
+	}
+}
+
+func TestRevokeAccessSignsOutEverywhere(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	tok, err := e.users.NewAppPassword(ctx, e.user.ID, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := e.request("GET", "/", nil, true); w.Code != http.StatusOK {
+		t.Fatalf("session before: %d", w.Code)
+	}
+	if err := e.users.RevokeAccess(ctx, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.request("GET", "/", nil, true); w.Code == http.StatusOK {
+		t.Fatal("browser session survived the reset")
+	}
+	if _, ok := e.users.CheckAppPassword(ctx, "alice", tok); ok {
+		t.Fatal("app password survived the reset")
+	}
+}
+
+func TestAppPasswordLastUsedWrittenHourly(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	tok, _ := e.users.NewAppPassword(ctx, e.user.ID, "laptop")
+	lastUsed := func() (v int64) {
+		e.users.DB.QueryRow(ctx, `SELECT last_used FROM app_passwords WHERE user_id = ?`, e.user.ID).Scan(&v)
+		return v
+	}
+	e.users.CheckAppPassword(ctx, "alice", tok)
+	first := lastUsed()
+	if first == 0 {
+		t.Fatal("first use not recorded")
+	}
+	e.users.DB.Exec(ctx, `UPDATE app_passwords SET last_used = ? WHERE user_id = ?`, first-60, e.user.ID)
+	e.users.CheckAppPassword(ctx, "alice", tok)
+	if lastUsed() != first-60 {
+		t.Fatal("last_used rewritten within the hour")
+	}
+}
+
+func TestJobStopsForDisabledAccount(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	for _, d := range []string{"a", "dst"} {
+		if _, err := e.web.FS.Mkdir(ctx, e.user, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.web.jobs.mu.Lock()
+	e.web.jobs.sem = make(chan struct{}, 1)
+	e.web.jobs.mu.Unlock()
+	e.web.jobs.sem <- struct{}{} // hold the only slot so the job waits
+	if w := e.request("POST", "/jobs", strings.NewReader(`{"op":"move","dest":"dst","paths":["a"]}`), true); w.Code != http.StatusOK {
+		t.Fatalf("start: %d", w.Code)
+	}
+	if err := e.users.Update(ctx, e.user.ID, "Alice", "", false, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	<-e.web.jobs.sem
+	var jobs []job
+	for i := 0; i < 100; i++ {
+		jobs = e.web.jobs.forUser(e.user.ID)
+		if len(jobs) == 1 && jobs[0].State != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(jobs) != 1 || jobs[0].Done != 0 || !strings.Contains(jobs[0].Error, "disabled") {
+		t.Fatalf("job of a disabled account: %+v", jobs)
+	}
+	if _, err := e.files.Get(ctx, e.user.HomeStorageID, "a"); err != nil { // vfs refuses a disabled user, so ask files
+		t.Fatalf("source moved: %v", err)
 	}
 }

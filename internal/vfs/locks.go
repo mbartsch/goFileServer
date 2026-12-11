@@ -3,8 +3,14 @@ package vfs
 import (
 	"context"
 	"errors"
+	"path"
 	"slices"
+	"strings"
 	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 
 	"ncclone/internal/users"
 )
@@ -14,48 +20,87 @@ const metaLock int64 = 0
 
 var errBusy = errors.New("the folder keeps changing; try again")
 
-// lockTable holds one lock per storage, so a slow or hung backend only delays requests that use that storage.
-// A lock is a channel of size 1 so a waiter can give up when its request is cancelled.
-// shortcut: per node; distributed servers need a shared lock (same limit as before).
+// A pathLock covers a path in one storage and everything below it. Two locks conflict when they are on the same
+// storage and one path equals, contains or lies inside the other, so only operations on related files wait for each other.
+type pathLock struct {
+	sid int64
+	p   string // storage-relative, "" = the whole storage
+}
+
+func (a pathLock) conflicts(b pathLock) bool {
+	return a.sid == b.sid && (a.p == "" || b.p == "" || a.p == b.p ||
+		strings.HasPrefix(a.p, b.p+"/") || strings.HasPrefix(b.p, a.p+"/"))
+}
+
+// lockTable holds the path locks in force. A request takes all its locks at once or waits (so two requests can
+// never wait on each other), and gives up when its context is cancelled.
+// shortcut: per node, and a waiter on a wide lock can starve behind a stream of small ones; distributed servers need a shared lock.
 type lockTable struct {
-	mu sync.Mutex
-	m  map[int64]chan struct{}
+	mu   sync.Mutex
+	held map[int][]pathLock
+	next int
+	wake chan struct{} // closed on every release
 }
 
-func (t *lockTable) ch(id int64) chan struct{} {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.m == nil {
-		t.m = map[int64]chan struct{}{}
-	}
-	c := t.m[id]
-	if c == nil {
-		c = make(chan struct{}, 1)
-		t.m[id] = c
-	}
-	return c
-}
+var lockWait, _ = otel.Meter("ncclone/vfs").Float64Histogram("ncclone.lock.wait", metric.WithUnit("s"),
+	metric.WithDescription("time a request waited for the path locks it needs"))
 
-// lock takes the given locks in ascending id order (so two requests can never wait on each other).
-func (s *Service) lock(ctx context.Context, ids ...int64) (func(), error) {
-	ids = slices.Clone(ids)
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	for i, id := range ids {
+func (t *lockTable) acquire(ctx context.Context, ls []pathLock) (func(), error) {
+	start := time.Now()
+	defer func() { lockWait.Record(ctx, time.Since(start).Seconds()) }()
+	for {
+		t.mu.Lock()
+		if !t.conflict(ls) {
+			if t.held == nil {
+				t.held = map[int][]pathLock{}
+			}
+			t.next++
+			id := t.next
+			t.held[id] = ls
+			t.mu.Unlock()
+			return func() {
+				t.mu.Lock()
+				delete(t.held, id)
+				if t.wake != nil {
+					close(t.wake)
+					t.wake = nil
+				}
+				t.mu.Unlock()
+			}, nil
+		}
+		if t.wake == nil {
+			t.wake = make(chan struct{})
+		}
+		w := t.wake
+		t.mu.Unlock()
 		select {
-		case s.locks.ch(id) <- struct{}{}:
+		case <-w:
 		case <-ctx.Done():
-			s.unlock(ids[:i])
 			return nil, ctx.Err()
 		}
 	}
-	return func() { s.unlock(ids) }, nil
 }
 
-func (s *Service) unlock(ids []int64) {
-	for _, id := range ids {
-		<-s.locks.ch(id)
+func (t *lockTable) conflict(ls []pathLock) bool {
+	for _, h := range t.held {
+		for _, a := range h {
+			for _, b := range ls {
+				if a.conflicts(b) {
+					return true
+				}
+			}
+		}
 	}
+	return false
+}
+
+// lock takes whole storages (a metaLock id is a pseudo storage).
+func (s *Service) lock(ctx context.Context, ids ...int64) (func(), error) {
+	ls := make([]pathLock, len(ids))
+	for i, id := range ids {
+		ls[i] = pathLock{sid: id}
+	}
+	return s.locks.acquire(ctx, ls)
 }
 
 // lockStorage is the hook the files layer uses to hold one storage while it removes old trash and versions.
@@ -63,48 +108,50 @@ func (s *Service) lockStorage(ctx context.Context, sid int64) (func(), error) {
 	return s.lock(ctx, sid)
 }
 
-// storagesOf returns the storages the view paths live in. A path that does not exist yet counts as its nearest existing folder.
-func (s *Service) storagesOf(ctx context.Context, u *users.User, paths ...string) ([]int64, error) {
+// lockKeys returns the storage path each view path stands for. A path that does not exist yet counts as its
+// nearest existing folder plus the missing names.
+func (s *Service) lockKeys(ctx context.Context, u *users.User, paths ...string) ([]pathLock, error) {
 	roots, err := s.roots(ctx, u)
 	if err != nil {
 		return nil, err
 	}
-	var ids []int64
+	var out []pathLock
 	for _, p := range paths {
+		q := p
 		for {
-			n, err := s.statWithRoots(ctx, u, p, roots)
+			n, err := s.statWithRoots(ctx, u, q, roots)
 			if err == nil {
-				ids = append(ids, n.Entry.StorageID)
+				rest := strings.Trim(strings.TrimPrefix(p, q), "/")
+				out = append(out, pathLock{n.Entry.StorageID, path.Join(n.Entry.Path, rest)})
 				break
 			}
-			if p == "" {
+			if q == "" {
 				return nil, err
 			}
-			p = parent(p)
+			q = parent(q)
 		}
 	}
-	slices.Sort(ids)
-	return slices.Compact(ids), nil
+	return out, nil
 }
 
-// lockPaths locks the storages behind the view paths. The storages are found first without a lock, then locked,
-// then found again: if a move or mount change shifted them in between, it starts over.
+// lockPaths locks the files behind the view paths (and everything below them). The keys are found first without a
+// lock, then locked, then found again: if a move or mount change shifted them in between, it starts over.
 func (s *Service) lockPaths(ctx context.Context, u *users.User, paths ...string) (func(), error) {
 	u, err := s.principal(ctx, u)
 	if err != nil {
 		return nil, err
 	}
 	for try := 0; try < 4; try++ {
-		ids, err := s.storagesOf(ctx, u, paths...)
+		ls, err := s.lockKeys(ctx, u, paths...)
 		if err != nil {
 			return nil, err
 		}
-		unlock, err := s.lock(ctx, ids...)
+		unlock, err := s.locks.acquire(ctx, ls)
 		if err != nil {
 			return nil, err
 		}
-		again, err := s.storagesOf(ctx, u, paths...)
-		if err == nil && slices.Equal(ids, again) {
+		again, err := s.lockKeys(ctx, u, paths...)
+		if err == nil && slices.Equal(ls, again) {
 			return unlock, nil
 		}
 		unlock()

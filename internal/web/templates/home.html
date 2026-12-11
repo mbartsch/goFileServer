@@ -1,4 +1,4 @@
-{{template "head" "My files · ncclone"}}
+{{template "head" "Home · ncclone"}}
 <main class="files-shell" data-file-manager data-dav-url="{{.CurrentDAV}}" data-dav-root="{{.DAVRoot}}" data-view-path="{{.ViewPath}}" data-zip-url="{{.BasePath}}/zip" data-favorite-url="{{.BasePath}}/favorites" data-thumb-url="{{.BasePath}}/thumb">
 {{template "header" .}}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><ol>
@@ -32,7 +32,7 @@
 <table class="file-table" id="file-list">
   <thead><tr><th scope="col" class="pick-col"><input type="checkbox" id="select-all" aria-label="Select all items"></th><th scope="col" aria-sort="none"><button class="sort" type="button" data-sort="name">Name</button></th><th scope="col" class="size" aria-sort="none"><button class="sort" type="button" data-sort="size">Size</button></th><th scope="col" class="modified" aria-sort="none"><button class="sort" type="button" data-sort="mtime">Modified · UTC</button></th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
   <tbody>{{range .Items}}
-    <tr data-file data-name="{{.Name}}" data-url="{{.DAVURL}}" data-etag="{{.ETag}}" data-directory="{{.IsDir}}" data-path="{{.ViewPath}}" data-size="{{.Size}}" data-mtime="{{.Timestamp}}">
+    <tr data-file data-name="{{.Name}}" data-url="{{.DAVURL}}" data-etag="{{.ETag}}" data-directory="{{.IsDir}}" data-path="{{.ViewPath}}"{{if .NoMove}} data-nomove{{end}} data-size="{{.Size}}" data-mtime="{{.Timestamp}}">
       <td class="pick-col"><input type="checkbox" class="pick" aria-label="Select {{.Name}}"></td>
       <td><a class="filename" href="{{.URL}}" {{if not .IsDir}}download="{{.Name}}"{{end}}>
         {{if .IsDir}}<span class="file-icon folder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3V7Z" fill="currentColor" opacity=".18"/><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3V7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></span>
@@ -59,7 +59,7 @@
 </div>
 {{end}}
 </section>
-<footer class="page-footer">{{if .QuotaMax}}<progress value="{{.QuotaUsed}}" max="{{.QuotaMax}}" aria-label="Storage used"></progress><span>{{.UsedText}} of {{.QuotaText}} used</span>{{else if .UsedText}}<span>{{.UsedText}} used</span>{{end}}<span>{{len .Items}} {{if eq (len .Items) 1}}item{{else}}items{{end}}</span><a href="">Refresh folder</a></footer>
+<footer class="page-footer">{{if .QuotaMax}}<progress value="{{.QuotaUsed}}" max="{{.QuotaMax}}" aria-label="Storage used"></progress><span>{{.UsedText}} of {{.QuotaText}} used{{if .HeldText}} (+{{.HeldText}} being copied){{end}}</span>{{else if .UsedText}}<span>{{.UsedText}} used</span>{{end}}<span>{{len .Items}} {{if eq (len .Items) 1}}item{{else}}items{{end}}</span><a href="">Refresh folder</a></footer>
 <dialog id="name-dialog" aria-labelledby="name-title">
   <form id="name-form">
     <h2 id="name-title">New folder</h2>
@@ -90,14 +90,29 @@
     <div class="dialog-actions"><button class="secondary" type="button" data-close>Cancel</button><button type="submit">Create share</button></div>
   </form>
 </dialog>
-<dialog id="move-dialog" aria-labelledby="move-title">
+<dialog id="move-dialog" class="move" aria-labelledby="move-title">
   <form id="move-form">
     <h2 id="move-title">Move or copy</h2>
-    <label for="move-dest">Destination folder (empty = My files)</label><input id="move-dest" name="dest" autocomplete="off" placeholder="Documents/2026">
-    <div class="folder-picker" aria-label="Pick a destination folder"><p id="move-here" class="muted"></p><ul id="move-list"></ul></div>
-    <fieldset><label><input type="radio" name="op" value="MOVE" checked> Move</label> <label><input type="radio" name="op" value="COPY"> Copy</label></fieldset>
+    <p id="move-what" class="muted"></p>
+    <nav id="move-crumbs" class="crumbs" aria-label="Destination folder"></nav>
+    <div class="folder-picker">
+      <ul id="move-list" aria-label="Folders in this location"></ul>
+      <button id="move-new" class="quiet small" type="button">+ New folder here</button>
+      <div id="move-newrow" class="newrow" hidden><input id="move-newname" aria-label="New folder name" placeholder="New folder name" autocomplete="off"><button id="move-create" class="secondary small" type="button">Create folder</button></div>
+    </div>
+    <label for="move-dest">Or paste a path</label><input id="move-dest" name="dest" autocomplete="off" placeholder="Home/Documents/2026">
+    <fieldset id="move-conflict" class="attention" role="alert" hidden>
+      <legend>Attention</legend>
+      <p id="move-conflict-text"></p>
+      <label><input type="radio" name="conflict" value="skip" checked> Skip those items</label>
+      <label><input type="radio" name="conflict" value="rename"> Keep both (the new one gets a number)</label>
+      <label id="move-replace"><input type="radio" name="conflict" value="replace"> Replace the existing files (old versions are kept)</label>
+    </fieldset>
     <p id="move-error" class="dialog-error error" role="alert" hidden></p>
-    <div class="dialog-actions"><button class="secondary" type="button" data-close>Cancel</button><button type="submit">Go</button></div>
+    <div class="dialog-actions move-actions">
+      <div class="segmented" role="radiogroup" aria-label="Operation"><label><input type="radio" name="op" value="MOVE" checked><span>Move</span></label><label><input type="radio" name="op" value="COPY"><span>Copy</span></label></div>
+      <button class="secondary" type="button" data-close>Cancel</button><button id="move-go" type="submit">Move here</button>
+    </div>
   </form>
 </dialog>
 <dialog id="delete-dialog" aria-labelledby="delete-title">
