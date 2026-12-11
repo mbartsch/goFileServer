@@ -127,7 +127,8 @@ func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) 
 	// Clients probe these to discover the DAV root.
 	mux.Handle("/.well-known/caldav", http.RedirectHandler(cfg.BaseURL+"/remote.php/dav/", http.StatusMovedPermanently))
 	mux.Handle("/.well-known/carddav", http.RedirectHandler(cfg.BaseURL+"/remote.php/dav/", http.StatusMovedPermanently))
-	(&web.Handler{Auth: a, KV: store, Files: fs, FS: vfsvc, OIDC: cfg.OIDC, BaseURL: cfg.BaseURL}).Register(mux)
+	(&web.Handler{Auth: a, KV: store, Files: fs, FS: vfsvc, OIDC: cfg.OIDC, BaseURL: cfg.BaseURL,
+		ThumbRetryAfter: time.Duration(cfg.Thumbnails.RetryAfterHours) * time.Hour, ThumbGiveUpAfter: time.Duration(cfg.Thumbnails.GiveUpAfterHours) * time.Hour}).Register(mux)
 
 	a2 := &app{handler: mux, kv: store, files: fs}
 	if basePath != "" {

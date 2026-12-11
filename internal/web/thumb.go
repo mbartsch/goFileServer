@@ -86,7 +86,7 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		os.Chtimes(cache, time.Time{}, time.Now()) // keeps a used thumbnail out of SweepThumbs
 		if f, ok := parseFail(jpg); ok {
-			if f.bad || time.Since(f.last) < thumbRetryAfter {
+			if f.bad || time.Since(f.last) < h.thumbRetryAfter() {
 				http.NotFound(w, r)
 				return
 			}
@@ -129,11 +129,11 @@ func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string, prior *
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > thumbMaxPixels || len(raw) > thumbMaxBytes {
-		return nil, recordFail(cache, prior)
+		return nil, h.recordFail(cache, prior)
 	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return nil, recordFail(cache, prior)
+		return nil, h.recordFail(cache, prior)
 	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, shrink(src, thumbSize), &jpeg.Options{Quality: 80}); err != nil {
@@ -146,13 +146,27 @@ func (h *Handler) makeThumb(r *http.Request, sid int64, p, cache string, prior *
 var errNoThumb = errors.New("no thumbnail for this file")
 
 // A file that can't be thumbnailed leaves a marker in its cache slot instead of a JPEG: "F<first>,<last>" (unix seconds
-// of the first and the latest failed attempt) or "B". It is retried once the last attempt is thumbRetryAfter old.
-// An attempt that fails thumbGiveUpAfter after the first one makes it "B": bad for good (until the file changes, which
+// of the first and the latest failed attempt) or "B". It is retried once the last attempt is thumbRetryAfter() old.
+// An attempt that fails thumbGiveUpAfter() after the first one makes it "B": bad for good (until the file changes, which
 // changes the cache key).
 const (
-	thumbRetryAfter  = 4 * time.Hour
-	thumbGiveUpAfter = 24 * time.Hour
+	defaultThumbRetryAfter  = 4 * time.Hour
+	defaultThumbGiveUpAfter = 24 * time.Hour
 )
+
+func (h *Handler) thumbRetryAfter() time.Duration {
+	if h.ThumbRetryAfter > 0 {
+		return h.ThumbRetryAfter
+	}
+	return defaultThumbRetryAfter
+}
+
+func (h *Handler) thumbGiveUpAfter() time.Duration {
+	if h.ThumbGiveUpAfter > 0 {
+		return h.ThumbGiveUpAfter
+	}
+	return defaultThumbGiveUpAfter
+}
 
 type thumbFail struct {
 	first, last time.Time
@@ -171,13 +185,13 @@ func parseFail(b []byte) (f thumbFail, ok bool) {
 }
 
 // recordFail notes a failed attempt in the cache slot and returns errNoThumb.
-func recordFail(cache string, prior *thumbFail) error {
+func (h *Handler) recordFail(cache string, prior *thumbFail) error {
 	now := time.Now()
 	first := now
 	if prior != nil {
 		first = prior.first
 	}
-	if now.Sub(first) >= thumbGiveUpAfter {
+	if now.Sub(first) >= h.thumbGiveUpAfter() {
 		saveThumb(cache, []byte("B"))
 	} else {
 		saveThumb(cache, []byte(fmt.Sprintf("F%d,%d", first.Unix(), now.Unix())))

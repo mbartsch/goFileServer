@@ -30,6 +30,12 @@ type Config struct {
 	} `yaml:"retention"`
 
 	// Chunked-upload limits in MiB; 0 = built-in default (1024 per chunk, 20480 staged per user).
+	// A thumbnail that fails is retried this many hours after the last attempt, and marked bad when an attempt
+	// fails this many hours after the first. 0 = default (4 and 24).
+	Thumbnails struct {
+		RetryAfterHours  int `yaml:"retry_after_hours"`
+		GiveUpAfterHours int `yaml:"give_up_after_hours"`
+	}
 	Uploads struct {
 		MaxChunkMB  int64  `yaml:"max_chunk_mb"`
 		MaxStagedMB int64  `yaml:"max_staged_mb"`
@@ -88,6 +94,10 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Uploads.MaxChunkMB < 0 || c.Uploads.MaxStagedMB < 0 || c.Uploads.MaxChunkMB > 1<<30 || c.Uploads.MaxStagedMB > 1<<30 {
 		return nil, fmt.Errorf("uploads.max_chunk_mb and uploads.max_staged_mb must be between 0 and %d", 1<<30)
+	}
+	if t := c.Thumbnails; t.RetryAfterHours < 0 || t.GiveUpAfterHours < 0 || t.RetryAfterHours > 8760 || t.GiveUpAfterHours > 8760 ||
+		(t.RetryAfterHours > 0 && t.GiveUpAfterHours > 0 && t.GiveUpAfterHours < t.RetryAfterHours) {
+		return nil, fmt.Errorf("thumbnails: hours must be between 0 and 8760, and give_up_after_hours at least retry_after_hours")
 	}
 	if c.BaseURL == "" {
 		return nil, fmt.Errorf("base_url is required (config file or NCCLONE_BASE_URL)")

@@ -26,6 +26,12 @@ oidc: []
 #    groups_claim: groups
 #    admin_groups: [ncclone-admins]
 
+# Thumbnails that fail to render: retried this many hours after the last attempt, and marked bad when an attempt fails
+# this many hours after the first. 0 or unset = default.
+# thumbnails:
+#   retry_after_hours: 4
+#   give_up_after_hours: 24
+
 # Chunked-upload limits (the desktop client sends big files in chunks). 0 or unset = default.
 # Unfinished chunks sit on disk until the file is complete, so max_staged_mb is also the largest file you can upload.
 # uploads:

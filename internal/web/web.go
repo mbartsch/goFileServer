@@ -46,6 +46,8 @@ type Handler struct {
 	oidc    []*oidcProvider
 	oidcMu  sync.RWMutex
 	BaseURL string
+	// Thumbnail retry timing; 0 = 4 hours and 24 hours.
+	ThumbRetryAfter, ThumbGiveUpAfter time.Duration
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {

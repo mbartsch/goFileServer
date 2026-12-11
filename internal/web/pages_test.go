@@ -818,6 +818,17 @@ func TestThumbnails(t *testing.T) {
 	if get() != http.StatusNotFound || marker() == before || !strings.HasPrefix(marker(), "F") {
 		t.Fatalf("no retry after 4 hours: %q", marker())
 	}
+	e.web.ThumbRetryAfter, e.web.ThumbGiveUpAfter = time.Hour, 2*time.Hour // configurable: 90 minutes is now past the retry time
+	setMarker(90*time.Minute, 90*time.Minute)
+	before = marker()
+	if get() != http.StatusNotFound || marker() == before {
+		t.Fatalf("custom retry time ignored: %q", marker())
+	}
+	setMarker(3*time.Hour, 90*time.Minute)
+	if get() != http.StatusNotFound || marker() != "B" {
+		t.Fatalf("custom give-up time ignored: %q", marker())
+	}
+	e.web.ThumbRetryAfter, e.web.ThumbGiveUpAfter = 0, 0
 	setMarker(25*time.Hour, 5*time.Hour)
 	if get() != http.StatusNotFound || marker() != "B" {
 		t.Fatalf("not marked bad after 24 hours: %q", marker())

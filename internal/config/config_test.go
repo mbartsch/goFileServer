@@ -43,6 +43,17 @@ func TestUploadLimits(t *testing.T) {
 	}
 }
 
+func TestThumbnailHours(t *testing.T) {
+	if err := load(t, "thumbnails:\n  retry_after_hours: 2\n  give_up_after_hours: 12\n"); err != nil {
+		t.Fatalf("valid hours rejected: %v", err)
+	}
+	for _, body := range []string{"thumbnails:\n  retry_after_hours: -1\n", "thumbnails:\n  retry_after_hours: 10\n  give_up_after_hours: 5\n"} {
+		if err := load(t, body); err == nil || !strings.Contains(err.Error(), "thumbnails") {
+			t.Fatalf("%q accepted: %v", body, err)
+		}
+	}
+}
+
 func TestUploadTempDir(t *testing.T) {
 	c := &Config{DataDir: filepath.Join(t.TempDir(), "data")}
 	if got := c.UploadTempDir(); got != filepath.Join(c.DataDir, "uploads") {
