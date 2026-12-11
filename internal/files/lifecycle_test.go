@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path/filepath"
@@ -364,5 +365,61 @@ func TestPruneRemovesExpiredBytesAndMetadata(t *testing.T) {
 	}
 	if got := readText(t, s, sid, "history.txt"); got != "new" {
 		t.Fatalf("live bytes pruned: %q", got)
+	}
+}
+
+func TestPruneBatchesAndSurvivesFailures(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	defer func(b, r int) { pruneBatch, pruneRounds = b, r }(pruneBatch, pruneRounds)
+	e := putText(t, s, sid, "h.txt", "v0")
+	for i := 1; i <= 5; i++ {
+		putText(t, s, sid, "h.txt", fmt.Sprintf("v%d", i))
+	}
+	if _, err := s.DB.Exec(ctx, `UPDATE versions SET created_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	left := func() int {
+		v, err := s.Versions(ctx, e.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(v)
+	}
+	if left() != 5 {
+		t.Fatalf("setup: %d versions", left())
+	}
+	pruneBatch, pruneRounds = 2, 2 // one call removes at most 4
+	if err := s.Prune(ctx, time.Hour, 0); err != nil {
+		t.Fatal(err)
+	}
+	if left() != 1 {
+		t.Fatalf("after one capped call %d versions remain, want 1", left())
+	}
+	if err := s.Prune(ctx, time.Hour, 0); err != nil || left() != 0 {
+		t.Fatalf("next call: %v, %d remain", err, left())
+	}
+
+	// One item that fails must not stop the others.
+	for i := 1; i <= 3; i++ {
+		putText(t, s, sid, "h.txt", fmt.Sprintf("w%d", i))
+	}
+	if _, err := s.DB.Exec(ctx, `UPDATE versions SET created_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	s.Lock = func(context.Context, int64) (func(), error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("storage unavailable")
+		}
+		return func() {}, nil
+	}
+	pruneBatch, pruneRounds = 500, 20
+	if err := s.Prune(ctx, time.Hour, 0); err == nil {
+		t.Fatal("failure not reported")
+	}
+	if left() != 1 {
+		t.Fatalf("%d versions remain, want only the failed one", left())
 	}
 }

@@ -795,8 +795,8 @@ func (s *Service) Scan(ctx context.Context) error {
 }
 
 func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration) error {
-	if _, err := s.Files.DB.Exec(ctx, `DELETE FROM activity WHERE created_at < ?`, time.Now().Add(-activityKeepDays*24*time.Hour).Unix()); err != nil {
-		return err
-	}
-	return s.Files.Prune(ctx, versionAge, trashAge)
+	// The files prune goes first and the activity cleanup can't block it; both errors are reported.
+	err := s.Files.Prune(ctx, versionAge, trashAge)
+	_, aerr := s.Files.DB.Exec(ctx, `DELETE FROM activity WHERE created_at < ?`, time.Now().Add(-activityKeepDays*24*time.Hour).Unix())
+	return errors.Join(err, aerr)
 }
