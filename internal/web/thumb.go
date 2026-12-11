@@ -14,6 +14,7 @@ import (
 	_ "image/png"
 	"io"
 	"io/fs"
+	"ncclone/internal/config"
 	"net/http"
 	"os"
 	"path"
@@ -84,7 +85,9 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 	var prior *thumbFail
 	jpg, err := os.ReadFile(cache)
 	if err == nil {
-		os.Chtimes(cache, time.Time{}, time.Now()) // keeps a used thumbnail out of SweepThumbs
+		if fi, e := os.Stat(cache); e == nil && time.Since(fi.ModTime()) > 24*time.Hour {
+			os.Chtimes(cache, time.Time{}, time.Now()) // keeps a used thumbnail out of SweepThumbs; once a day is enough
+		}
 		if f, ok := parseFail(jpg); ok {
 			if f.bad || time.Since(f.last) < h.thumbRetryAfter() {
 				http.NotFound(w, r)
@@ -94,7 +97,14 @@ func (h *Handler) thumb(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		jpg, err = h.makeThumb(r, n.Entry.StorageID, n.Entry.Path, cache, prior)
+		// One decode per file at a time: users opening the same new folder share the result.
+		v, ferr, _ := h.thumbFlight.Do(cache, func() (any, error) {
+			return h.makeThumb(r, n.Entry.StorageID, n.Entry.Path, cache, prior)
+		})
+		jpg, err = nil, ferr
+		if err == nil {
+			jpg = v.([]byte)
+		}
 	}
 	if err != nil {
 		http.NotFound(w, r)
@@ -150,8 +160,8 @@ var errNoThumb = errors.New("no thumbnail for this file")
 // An attempt that fails thumbGiveUpAfter() after the first one makes it "B": bad for good (until the file changes, which
 // changes the cache key).
 const (
-	defaultThumbRetryAfter  = 4 * time.Hour
-	defaultThumbGiveUpAfter = 24 * time.Hour
+	defaultThumbRetryAfter  = config.DefaultThumbRetryHours * time.Hour
+	defaultThumbGiveUpAfter = config.DefaultThumbGiveUpHours * time.Hour
 )
 
 func (h *Handler) thumbRetryAfter() time.Duration {

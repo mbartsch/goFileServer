@@ -13,6 +13,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Thumbnail retry timing used when the config leaves it at 0.
+const (
+	DefaultThumbRetryHours  = 4
+	DefaultThumbGiveUpHours = 24
+)
+
 var oidcID = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
 
 type Config struct {
@@ -95,8 +101,15 @@ func Load(path string) (*Config, error) {
 	if c.Uploads.MaxChunkMB < 0 || c.Uploads.MaxStagedMB < 0 || c.Uploads.MaxChunkMB > 1<<30 || c.Uploads.MaxStagedMB > 1<<30 {
 		return nil, fmt.Errorf("uploads.max_chunk_mb and uploads.max_staged_mb must be between 0 and %d", 1<<30)
 	}
-	if t := c.Thumbnails; t.RetryAfterHours < 0 || t.GiveUpAfterHours < 0 || t.RetryAfterHours > 8760 || t.GiveUpAfterHours > 8760 ||
-		(t.RetryAfterHours > 0 && t.GiveUpAfterHours > 0 && t.GiveUpAfterHours < t.RetryAfterHours) {
+	// The check uses the effective values: with one of them unset, the other must still fit the default of its partner.
+	retry, giveUp := c.Thumbnails.RetryAfterHours, c.Thumbnails.GiveUpAfterHours
+	if retry == 0 {
+		retry = DefaultThumbRetryHours
+	}
+	if giveUp == 0 {
+		giveUp = DefaultThumbGiveUpHours
+	}
+	if t := c.Thumbnails; t.RetryAfterHours < 0 || t.GiveUpAfterHours < 0 || t.RetryAfterHours > 8760 || t.GiveUpAfterHours > 8760 || giveUp < retry {
 		return nil, fmt.Errorf("thumbnails: hours must be between 0 and 8760, and give_up_after_hours at least retry_after_hours")
 	}
 	if c.BaseURL == "" {

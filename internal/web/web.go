@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sync/singleflight"
 	"html/template"
 	"io/fs"
 	"log/slog"
@@ -48,6 +49,7 @@ type Handler struct {
 	BaseURL string
 	// Thumbnail retry timing; 0 = 4 hours and 24 hours.
 	ThumbRetryAfter, ThumbGiveUpAfter time.Duration
+	thumbFlight                       singleflight.Group
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {

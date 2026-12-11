@@ -47,7 +47,8 @@ func TestThumbnailHours(t *testing.T) {
 	if err := load(t, "thumbnails:\n  retry_after_hours: 2\n  give_up_after_hours: 12\n"); err != nil {
 		t.Fatalf("valid hours rejected: %v", err)
 	}
-	for _, body := range []string{"thumbnails:\n  retry_after_hours: -1\n", "thumbnails:\n  retry_after_hours: 10\n  give_up_after_hours: 5\n"} {
+	for _, body := range []string{"thumbnails:\n  retry_after_hours: -1\n", "thumbnails:\n  retry_after_hours: 10\n  give_up_after_hours: 5\n",
+		"thumbnails:\n  retry_after_hours: 30\n", "thumbnails:\n  give_up_after_hours: 2\n"} {
 		if err := load(t, body); err == nil || !strings.Contains(err.Error(), "thumbnails") {
 			t.Fatalf("%q accepted: %v", body, err)
 		}

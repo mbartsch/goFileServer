@@ -790,6 +790,26 @@ func TestThumbnails(t *testing.T) {
 		t.Fatalf("anonymous thumb: %d", w.Code)
 	}
 
+	// A hit refreshes the cache file's age only when it is more than a day old.
+	e.request("GET", "/thumb?path=pic.png", nil, true) // makes the cache file again after the sweep above
+	for _, c := range []struct {
+		age  time.Duration
+		want bool
+	}{{48 * time.Hour, true}, {time.Hour, false}} {
+		at := time.Now().Add(-c.age)
+		if err := os.Chtimes(cache, at, at); err != nil {
+			t.Fatal(err)
+		}
+		e.request("GET", "/thumb?path=pic.png", nil, true)
+		fi, err := os.Stat(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refreshed := time.Since(fi.ModTime()) < 30*time.Minute; refreshed != c.want {
+			t.Fatalf("cache file %v old: refreshed=%v, want %v", c.age, refreshed, c.want)
+		}
+	}
+
 	// A file that can't be thumbnailed leaves a marker: not retried for 4 hours, retried after, bad after 24 hours.
 	fn, err := e.web.FS.Stat(ctx, e.user, "fake.png")
 	if err != nil {
