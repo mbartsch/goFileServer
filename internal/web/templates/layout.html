@@ -1,0 +1,25 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}}</title>
+<style>{{css}}</style>
+</head>
+<body>{{end}}
+{{define "foot"}}</main></body></html>{{end}}
+{{define "header"}}<header class="app-header">
+  <a class="wordmark" href="{{.BasePath}}/">ncclone</a>
+  <nav class="app-nav" aria-label="Main">
+    <a href="{{.BasePath}}/"{{if eq .Active "files"}} aria-current="page"{{end}}>Files</a>
+    <a href="{{.BasePath}}/shares"{{if eq .Active "shares"}} aria-current="page"{{end}}>Shares</a>
+    <a href="{{.BasePath}}/activity"{{if eq .Active "activity"}} aria-current="page"{{end}}>Activity</a>
+    <a href="{{.BasePath}}/notifications" id="notif-link" data-count-url="{{.BasePath}}/notifications/count"{{if eq .Active "notifications"}} aria-current="page"{{end}}>Notifications<span id="notif-badge" hidden></span></a>
+    <a href="{{.BasePath}}/trash"{{if eq .Active "trash"}} aria-current="page"{{end}}>Trash</a>
+    {{if .User.IsAdmin}}<a href="{{.BasePath}}/admin"{{if eq .Active "admin"}} aria-current="page"{{end}}>Admin</a>{{end}}
+  </nav>
+  <div class="account">
+    <a class="account-name" href="{{.BasePath}}/account"{{if eq .Active "account"}} aria-current="page"{{end}}>{{.User.DisplayName}}</a>
+    <form method="post" action="{{.BasePath}}/logout"><button class="quiet" type="submit">Log out</button></form>
+  </div>
+<script src="{{.BasePath}}/static/notify.js" defer></script></header>{{end}}

@@ -1,0 +1,16 @@
+{{template "head" "Log in"}}
+<main class="auth-card">
+<a class="wordmark" href="{{.BasePath}}/">ncclone</a>
+<h1>Log in</h1>
+<p class="muted">Your files, in one place.</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form method="post" action="{{.BasePath}}/login">
+  <input type="hidden" name="next" value="{{.Next}}">
+  <label for="username">Username</label>
+  <input id="username" name="username" autocomplete="username" value="{{.Username}}" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button type="submit">Log in</button>
+</form>
+{{if .Providers}}<p class="divider">or</p>{{range .Providers}}<a class="button secondary" style="display:flex;margin-top:.5rem" href="{{$.BasePath}}/login/oidc/{{.ID}}?next={{$.Next | urlq}}">Sign in with {{if .Name}}{{.Name}}{{else}}{{.ID}}{{end}}</a>{{end}}{{end}}
+{{template "foot"}}

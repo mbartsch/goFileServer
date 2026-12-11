@@ -1,0 +1,16 @@
+{{template "head" "Search · ncclone"}}
+<main class="files-shell">
+{{template "header" .}}
+<section class="toolbar"><div><h1>Search</h1><p class="muted">Names containing “{{.Query}}” in all your folders.</p></div>
+  <form class="toolbar-actions" method="get" action="{{.BasePath}}/search"><input type="search" name="q" value="{{.Query}}" aria-label="Search all files" autocomplete="off"><button type="submit">Search</button></form>
+</section>
+{{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
+<section class="file-panel" aria-label="Search results">
+{{if .Hits}}
+<table class="file-table"><thead><tr><th scope="col">Name</th><th scope="col">Folder</th><th scope="col" class="size">Size</th></tr></thead><tbody>
+{{range .Hits}}<tr><td><a class="filename" href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a></td><td class="file-meta">{{.Where}}</td><td class="file-meta size">{{if not .IsDir}}{{.SizeText}}{{end}}</td></tr>{{end}}
+</tbody></table>
+{{if .Truncated}}<p class="notice">Showing the first results only. Refine the search.</p>{{end}}
+{{else if not .Message}}<div class="empty-state"><h2>Nothing found</h2></div>{{end}}
+</section>
+{{template "foot"}}

@@ -1,0 +1,305 @@
+package storage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+)
+
+// S3 stores files as objects; dirs are zero-byte "<key>/" markers or implied by key prefixes.
+type S3 struct {
+	c      *minio.Client
+	bucket string
+	prefix string // "" or "x/y/"
+}
+
+type s3Config struct {
+	Endpoint, Bucket, Prefix, AccessKey, SecretKey, Region string
+	UseSSL, PathStyle                                      bool
+}
+
+func NewS3(cfg s3Config) (*S3, error) {
+	if cfg.Endpoint == "" || cfg.Bucket == "" {
+		return nil, errors.New("s3: Endpoint and Bucket are required")
+	}
+	prefix := strings.Trim(cfg.Prefix, "/")
+	if prefix != "" {
+		if err := checkPath(prefix); err != nil {
+			return nil, err
+		}
+		prefix += "/"
+	}
+	lookup := minio.BucketLookupAuto
+	if cfg.PathStyle {
+		lookup = minio.BucketLookupPath
+	}
+	c, err := minio.New(cfg.Endpoint, &minio.Options{
+		Creds:        credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
+		Secure:       cfg.UseSSL,
+		Region:       cfg.Region,
+		BucketLookup: lookup,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &S3{c: c, bucket: cfg.Bucket, prefix: prefix}, nil
+}
+
+// checkPath rejects absolute paths and ".." segments so keys can't leave the prefix.
+func checkPath(p string) error {
+	if strings.HasPrefix(p, "/") {
+		return fmt.Errorf("s3: invalid path %q", p)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("s3: invalid path %q", p)
+		}
+	}
+	return nil
+}
+
+// key maps a path to an object key ("" is the bare prefix).
+func (s *S3) key(p string) (string, error) {
+	if err := checkPath(p); err != nil {
+		return "", err
+	}
+	return s.prefix + strings.Trim(p, "/"), nil
+}
+
+// dirPrefix is the listing prefix for the dir p.
+func (s *S3) dirPrefix(p string) (string, error) {
+	k, err := s.key(p)
+	if err != nil {
+		return "", err
+	}
+	if strings.Trim(p, "/") == "" {
+		return s.prefix, nil
+	}
+	return k + "/", nil
+}
+
+func s3Err(err error) error {
+	if err == nil {
+		return nil
+	}
+	r := minio.ToErrorResponse(err)
+	if r.Code == "NoSuchKey" || r.Code == "NotFound" || r.StatusCode == http.StatusNotFound {
+		return fs.ErrNotExist
+	}
+	return err
+}
+
+func (s *S3) Close() error { return nil }
+
+func mtimeOf(userMeta map[string]string, lastMod time.Time) time.Time {
+	for _, k := range []string{"Mtime", "X-Amz-Meta-Mtime", "mtime"} {
+		if v, ok := userMeta[k]; ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return time.Unix(n, 0)
+			}
+		}
+	}
+	return lastMod
+}
+
+func (s *S3) Stat(ctx context.Context, p string) (Info, error) {
+	k, err := s.key(p)
+	if err != nil {
+		return Info{}, err
+	}
+	if p == "" {
+		return Info{Name: ".", IsDir: true}, nil
+	}
+	oi, err := s.c.StatObject(ctx, s.bucket, k, minio.StatObjectOptions{})
+	if err == nil {
+		return Info{Name: path.Base(k), Size: oi.Size, MTime: mtimeOf(oi.UserMetadata, oi.LastModified)}, nil
+	}
+	if s3Err(err) != fs.ErrNotExist {
+		return Info{}, err
+	}
+	// Not a file: a dir if the marker exists or any key lives below it.
+	for o := range s.c.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: k + "/", MaxKeys: 1}) {
+		if o.Err != nil {
+			return Info{}, s3Err(o.Err)
+		}
+		return Info{Name: path.Base(k), IsDir: true, MTime: o.LastModified}, nil
+	}
+	return Info{}, fs.ErrNotExist
+}
+
+func (s *S3) List(ctx context.Context, dir string) ([]Info, error) {
+	pre, err := s.dirPrefix(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []Info
+	for o := range s.c.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: pre, WithMetadata: true}) {
+		if o.Err != nil {
+			return nil, s3Err(o.Err)
+		}
+		if o.Key == pre {
+			continue // the dir's own marker
+		}
+		n := strings.TrimPrefix(o.Key, pre)
+		if dir == "" && strings.TrimSuffix(n, "/") == Internal {
+			continue // hidden like the local backend
+		}
+		if strings.HasSuffix(n, "/") {
+			out = append(out, Info{Name: strings.TrimSuffix(n, "/"), IsDir: true, MTime: o.LastModified})
+		} else {
+			out = append(out, Info{Name: n, Size: o.Size, MTime: mtimeOf(o.UserMetadata, o.LastModified)})
+		}
+	}
+	if len(out) == 0 && dir != "" {
+		if _, err := s.Stat(ctx, dir); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *S3) Open(ctx context.Context, p string) (io.ReadSeekCloser, error) {
+	k, err := s.key(p)
+	if err != nil {
+		return nil, err
+	}
+	o, err := s.c.GetObject(ctx, s.bucket, k, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, s3Err(err)
+	}
+	if _, err := o.Stat(); err != nil { // GetObject is lazy; surface NoSuchKey now
+		o.Close()
+		return nil, s3Err(err)
+	}
+	return o, nil
+}
+
+func (s *S3) Write(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Info, error) {
+	k, err := s.key(p)
+	if err != nil || p == "" {
+		return Info{}, errors.Join(err, errors.New("s3: invalid write path"))
+	}
+	if mtime.IsZero() {
+		mtime = time.Now()
+	}
+	opts := minio.PutObjectOptions{UserMetadata: map[string]string{"Mtime": strconv.FormatInt(mtime.Unix(), 10)}}
+	if size < 0 {
+		opts.PartSize = 16 << 20
+	}
+	if _, err := s.c.PutObject(ctx, s.bucket, k, r, size, opts); err != nil {
+		return Info{}, err
+	}
+	return s.Stat(ctx, p)
+}
+
+func (s *S3) Mkdir(ctx context.Context, p string) error {
+	pre, err := s.dirPrefix(p)
+	if err != nil || p == "" {
+		return err
+	}
+	_, err = s.c.PutObject(ctx, s.bucket, pre, strings.NewReader(""), 0, minio.PutObjectOptions{})
+	return err
+}
+
+// keysUnder lists every key of p: the object itself plus everything below p/.
+func (s *S3) keysUnder(ctx context.Context, p string) ([]string, error) {
+	k, err := s.key(p)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	if p != "" {
+		if _, err := s.c.StatObject(ctx, s.bucket, k, minio.StatObjectOptions{}); err == nil {
+			keys = append(keys, k)
+		} else if s3Err(err) != fs.ErrNotExist {
+			return nil, err
+		}
+	}
+	pre, _ := s.dirPrefix(p)
+	for o := range s.c.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: pre, Recursive: true}) {
+		if o.Err != nil {
+			return nil, s3Err(o.Err)
+		}
+		keys = append(keys, o.Key)
+	}
+	return keys, nil
+}
+
+func (s *S3) Remove(ctx context.Context, p string) error {
+	keys, err := s.keysUnder(ctx, p)
+	if err != nil {
+		return err
+	}
+	ch := make(chan minio.ObjectInfo)
+	go func() {
+		defer close(ch)
+		for _, k := range keys {
+			select {
+			case ch <- minio.ObjectInfo{Key: k}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	var first error
+	for e := range s.c.RemoveObjects(ctx, s.bucket, ch, minio.RemoveObjectsOptions{}) {
+		if first == nil {
+			first = e.Err
+		}
+	}
+	return first
+}
+
+func (s *S3) Copy(ctx context.Context, from, to string) error {
+	fk, err := s.key(from)
+	if err != nil {
+		return err
+	}
+	tk, err := s.key(to)
+	if err != nil {
+		return err
+	}
+	keys, err := s.keysUnder(ctx, from)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return fs.ErrNotExist
+	}
+	for _, k := range keys {
+		// shortcut: single CopyObject call, limited to 5 GiB per object; use ComposeObject if larger files appear.
+		_, err := s.c.CopyObject(ctx,
+			minio.CopyDestOptions{Bucket: s.bucket, Object: tk + strings.TrimPrefix(k, fk)},
+			minio.CopySrcOptions{Bucket: s.bucket, Object: k})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *S3) Rename(ctx context.Context, from, to string) error {
+	if err := s.Copy(ctx, from, to); err != nil {
+		return err
+	}
+	return s.Remove(ctx, from)
+}
+
+func openS3(config string) (Backend, error) {
+	var c s3Config
+	if err := json.Unmarshal([]byte(config), &c); err != nil {
+		return nil, errors.New("s3: invalid config JSON")
+	}
+	return NewS3(c)
+}

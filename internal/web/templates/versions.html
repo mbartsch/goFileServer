@@ -1,0 +1,13 @@
+{{template "head" "Versions · ncclone"}}
+<main class="files-shell">
+{{template "header" .}}
+<section class="toolbar"><div><h1>Versions of {{.Name}}</h1><p class="muted">{{.Path}}</p></div></section>
+{{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
+<section class="file-panel">
+{{if .Items}}<table><thead><tr><th>Saved · UTC</th><th>Size</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>
+{{range .Items}}<tr><td>{{.Created}}</td><td>{{.Size}}</td>
+<td><form method="post" action="{{$.BasePath}}/versions/restore"><input type="hidden" name="path" value="{{$.Path}}"><input type="hidden" name="version" value="{{.ID}}"><button class="small" type="submit">Restore this version</button></form></td></tr>{{end}}</tbody></table>
+{{else}}<p class="muted">No older versions yet. A version is kept each time the file is overwritten.</p>{{end}}
+</section>
+</main>
+{{template "foot"}}

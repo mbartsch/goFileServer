@@ -1,0 +1,12 @@
+{{template "head" "Notifications · ncclone"}}
+<main class="files-shell">
+{{template "header" .}}
+<section class="toolbar"><div><h1>Notifications</h1><p class="muted">Messages about shares made with you.</p></div></section>
+<section class="file-panel" aria-label="Notifications">
+{{if .Rows}}
+<table class="file-table"><thead><tr><th scope="col">When · UTC</th><th scope="col">Message</th></tr></thead><tbody>
+{{range .Rows}}<tr><td class="file-meta">{{.When}}</td><td>{{if .Unread}}<strong>{{end}}<a href="{{.Link}}">{{.Message}}</a>{{if .Unread}}</strong> <span class="muted">new</span>{{end}}</td></tr>{{end}}
+</tbody></table>
+{{else}}<div class="empty-state"><h2>No notifications</h2></div>{{end}}
+</section>
+{{template "foot"}}

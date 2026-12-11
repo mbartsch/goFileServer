@@ -1,0 +1,836 @@
+package files
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"ncclone/internal/db"
+	"ncclone/internal/storage"
+)
+
+type Version struct {
+	ID, FileID, StorageID int64
+	BlobPath              string
+	Size, MTime           int64
+	Checksum              string
+	CreatedAt             int64
+}
+
+type TrashEntry struct {
+	ID, OwnerID, RootFileID, StorageID int64
+	BlobPath, OriginalPath, ViewPath   string
+	IsDir                              bool
+	Size, DeletedAt                    int64
+}
+
+func ensureDir(ctx context.Context, be storage.Backend, p string) error {
+	if p == "" {
+		return nil
+	}
+	if i, err := be.Stat(ctx, p); err == nil {
+		if !i.IsDir {
+			return ErrNotDir
+		}
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := ensureDir(ctx, be, parentOf(p)); err != nil {
+		return err
+	}
+	if err := be.Mkdir(ctx, p); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) saveVersion(ctx context.Context, e *Entry) (*Version, error) {
+	if e.IsDir || internal(e.Path) {
+		return nil, ErrInvalid
+	}
+	be, err := s.Backend(ctx, e.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureDir(ctx, be, storage.Internal+"/versions"); err != nil {
+		return nil, err
+	}
+	v := &Version{FileID: e.ID, StorageID: e.StorageID, BlobPath: storage.Internal + "/versions/" + randHex(16),
+		Size: e.Size, MTime: e.MTime, Checksum: e.Checksum, CreatedAt: time.Now().Unix()}
+	if err := be.Copy(ctx, e.Path, v.BlobPath); err != nil {
+		return nil, err
+	}
+	err = s.DB.QueryRow(ctx, `INSERT INTO versions (file_id, storage_id, blob_path, size, mtime, checksum, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`, v.FileID, v.StorageID, v.BlobPath, v.Size, v.MTime, v.Checksum, v.CreatedAt).Scan(&v.ID)
+	if err != nil {
+		be.Remove(context.WithoutCancel(ctx), v.BlobPath)
+		return nil, err
+	}
+	return v, nil
+}
+
+func (s *Service) removeVersion(ctx context.Context, v Version) error {
+	be, err := s.Backend(ctx, v.StorageID)
+	if err != nil {
+		return err
+	}
+	if err := be.Remove(ctx, v.BlobPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	_, err = s.DB.Exec(ctx, `DELETE FROM versions WHERE id = ?`, v.ID)
+	return err
+}
+
+// Versions returns newest first. Authorization belongs to the caller's VFS.
+func (s *Service) Versions(ctx context.Context, fileID int64) ([]Version, error) {
+	rows, err := s.DB.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at
+		FROM versions WHERE file_id = ? ORDER BY created_at DESC, id DESC`, fileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Version
+	for rows.Next() {
+		var v Version
+		if err := rows.Scan(&v.ID, &v.FileID, &v.StorageID, &v.BlobPath, &v.Size, &v.MTime, &v.Checksum, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) RestoreVersion(ctx context.Context, fileID, versionID int64) (*Entry, error) {
+	e, err := s.ByID(ctx, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if internal(e.Path) || e.IsDir {
+		return nil, ErrInvalid
+	}
+	var v Version
+	err = s.DB.QueryRow(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at
+		FROM versions WHERE id = ? AND file_id = ?`, versionID, fileID).
+		Scan(&v.ID, &v.FileID, &v.StorageID, &v.BlobPath, &v.Size, &v.MTime, &v.Checksum, &v.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	be, err := s.Backend(ctx, v.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	f, err := be.Open(ctx, v.BlobPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	updated, _, err := s.Put(ctx, e.StorageID, e.Path, f, v.Size, v.MTime, v.Checksum)
+	return updated, err
+}
+
+type operationDetails struct {
+	Phase       string `json:"phase"`
+	ViewPath    string `json:"view_path,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	BackupPath  string `json:"backup_path,omitempty"`
+	Old         *Entry `json:"old,omitempty"`
+	TrashID     int64  `json:"trash_id,omitempty"`
+	VersionID   int64  `json:"version_id,omitempty"`
+	NewID       int64  `json:"new_id,omitempty"`
+}
+
+type operation struct {
+	ID, Kind         string
+	FileID           int64
+	SrcSID, DstSID   int64
+	SrcPath, DstPath string
+	ActorID          int64
+	CreatedAt        int64
+	Details          operationDetails
+}
+
+func (o operation) stage() string { return storage.Internal + "/tmp/" + o.ID + "/new" }
+
+func (s *Service) beginOperation(ctx context.Context, o *operation) error {
+	if o.ID == "" {
+		o.ID = randHex(16)
+	}
+	o.CreatedAt = time.Now().Unix()
+	b, err := json.Marshal(o.Details)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.Exec(ctx, `INSERT INTO file_operations
+		(id, kind, file_id, src_storage_id, src_path, dst_storage_id, dst_path, actor_id, created_at, details)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.ID, o.Kind, o.FileID, o.SrcSID, o.SrcPath, o.DstSID, o.DstPath, o.ActorID, o.CreatedAt, string(b))
+	return err
+}
+
+func operationPhase(ctx context.Context, tx *db.Tx, o *operation, phase string) error {
+	o.Details.Phase = phase
+	b, err := json.Marshal(o.Details)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE file_operations SET details = ? WHERE id = ?`, string(b), o.ID)
+	return err
+}
+
+func (s *Service) forgetOperation(ctx context.Context, o operation) error {
+	_, err := s.DB.Exec(ctx, `DELETE FROM file_operations WHERE id = ?`, o.ID)
+	return err
+}
+
+func fingerprint(t tree) string {
+	h := sha256.New()
+	var visit func(tree, string)
+	visit = func(n tree, p string) {
+		fmt.Fprintf(h, "%q:%t:%d\n", p, n.info.IsDir, n.size)
+		sort.Slice(n.kids, func(i, j int) bool { return n.kids[i].info.Name < n.kids[j].info.Name })
+		for _, k := range n.kids {
+			visit(k, path.Join(p, k.info.Name))
+		}
+	}
+	visit(t, "")
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func backendTree(ctx context.Context, be storage.Backend, p string) (tree, error) {
+	i, err := be.Stat(ctx, p)
+	if err != nil {
+		return tree{}, err
+	}
+	return walk(ctx, be, p, i)
+}
+
+func verifyTree(ctx context.Context, be storage.Backend, p, expected string) (tree, error) {
+	t, err := backendTree(ctx, be, p)
+	if err != nil {
+		return tree{}, err
+	}
+	if fingerprint(t) != expected {
+		return tree{}, fmt.Errorf("copied tree does not match source: %w", ErrInvalid)
+	}
+	return t, nil
+}
+
+// relocate keeps IDs while moving a subtree, including a detached internal trash root.
+func relocate(ctx context.Context, tx *db.Tx, e *Entry, dstSID int64, dst string, parentID int64) error {
+	lo, hi := subtree(e.Path)
+	if _, err := tx.Exec(ctx, `UPDATE filecache SET storage_id = ?, path = CAST(? AS TEXT) || substr(path, CAST(? AS INTEGER))
+		WHERE storage_id = ? AND path >= ? AND path < ?`,
+		dstSID, dst, utf8.RuneCountInString(e.Path)+1, e.StorageID, lo, hi); err != nil {
+		return err
+	}
+	var parent any
+	if parentID != 0 {
+		parent = parentID
+	}
+	_, err := tx.Exec(ctx, `UPDATE filecache SET storage_id = ?, path = ?, name = ?, parent_id = ? WHERE id = ?`,
+		dstSID, dst, path.Base(dst), parent, e.ID)
+	return err
+}
+
+func (s *Service) Trash(ctx context.Context, e *Entry, ownerID int64, viewPath string) (*TrashEntry, error) {
+	if e.Path == "" || internal(e.Path) || ownerID <= 0 {
+		return nil, ErrInvalid
+	}
+	be, err := s.Backend(ctx, e.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	t, err := backendTree(ctx, be, e.Path)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureDir(ctx, be, storage.Internal+"/trash"); err != nil {
+		return nil, err
+	}
+	o := operation{ID: randHex(16), Kind: "trash", FileID: e.ID, SrcSID: e.StorageID,
+		SrcPath: e.Path, DstSID: e.StorageID, ActorID: ownerID,
+		Details: operationDetails{ViewPath: viewPath, Fingerprint: fingerprint(t)}}
+	o.DstPath = storage.Internal + "/trash/" + o.ID
+	if err := s.beginOperation(ctx, &o); err != nil {
+		return nil, err
+	}
+	if err := be.Rename(ctx, e.Path, o.DstPath); err != nil {
+		// Keep the intent: a backend may have copied bytes before a failed delete.
+		return nil, err
+	}
+	if err := s.finishTrash(ctx, o); err != nil {
+		return nil, err
+	}
+	return s.trashByFile(ctx, ownerID, e.ID)
+}
+
+const trashCols = `id, owner_id, root_file_id, storage_id, blob_path, original_path, view_path, is_dir, size, deleted_at`
+
+func scanTrash(r scanner) (*TrashEntry, error) {
+	t := &TrashEntry{}
+	err := r.Scan(&t.ID, &t.OwnerID, &t.RootFileID, &t.StorageID, &t.BlobPath, &t.OriginalPath,
+		&t.ViewPath, &t.IsDir, &t.Size, &t.DeletedAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotExist
+	}
+	return t, err
+}
+
+func (s *Service) trashByFile(ctx context.Context, ownerID, fileID int64) (*TrashEntry, error) {
+	return scanTrash(s.DB.QueryRow(ctx, `SELECT `+trashCols+` FROM trash WHERE owner_id = ? AND root_file_id = ?`, ownerID, fileID))
+}
+
+// TrashItems lists the owner's deleted items plus every item deleted in the given storages (the shared trash of mounts).
+func (s *Service) TrashItems(ctx context.Context, ownerID int64, sharedStorages ...int64) ([]TrashEntry, error) {
+	q, args := `SELECT `+trashCols+` FROM trash WHERE owner_id = ?`, []any{ownerID}
+	if len(sharedStorages) > 0 {
+		q += ` OR storage_id IN (?` + strings.Repeat(`, ?`, len(sharedStorages)-1) + `)`
+		for _, id := range sharedStorages {
+			args = append(args, id)
+		}
+	}
+	rows, err := s.DB.Query(ctx, q+` ORDER BY deleted_at DESC, id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrashEntry
+	for rows.Next() {
+		t, err := scanTrash(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) finishTrash(ctx context.Context, o operation) error {
+	return s.DB.InTx(ctx, func(tx *db.Tx) error {
+		e, err := row(ctx, tx, o.SrcSID, o.SrcPath)
+		if err != nil {
+			return err
+		}
+		if err := relocate(ctx, tx, e, o.DstSID, o.DstPath, 0); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO trash
+			(owner_id, root_file_id, storage_id, blob_path, original_path, view_path, is_dir, size, deleted_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, o.ActorID, e.ID, e.StorageID, o.DstPath,
+			o.SrcPath, o.Details.ViewPath, e.IsDir, e.Size, o.CreatedAt); err != nil {
+			return err
+		}
+		if err := bump(ctx, tx, e.StorageID, parentOf(e.Path), -e.Size); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM file_operations WHERE id = ?`, o.ID)
+		return err
+	})
+}
+
+func (s *Service) RestoreTrash(ctx context.Context, ownerID, trashID int64) (*Entry, error) {
+	t, err := scanTrash(s.DB.QueryRow(ctx, `SELECT `+trashCols+` FROM trash WHERE id = ? AND owner_id = ?`, trashID, ownerID))
+	if err != nil {
+		return nil, err
+	}
+	return s.restoreTrash(ctx, ownerID, t)
+}
+
+// TrashItem returns one item whoever deleted it; the caller must have checked the actor may restore it.
+func (s *Service) TrashItem(ctx context.Context, trashID int64) (*TrashEntry, error) {
+	return scanTrash(s.DB.QueryRow(ctx, `SELECT `+trashCols+` FROM trash WHERE id = ?`, trashID))
+}
+
+// RestoreItem restores an item already authorized by the caller (the shared trash of a mount).
+func (s *Service) RestoreItem(ctx context.Context, actorID int64, t *TrashEntry) (*Entry, error) {
+	return s.restoreTrash(ctx, actorID, t)
+}
+
+func (s *Service) restoreTrash(ctx context.Context, ownerID int64, t *TrashEntry) (*Entry, error) {
+	if _, err := s.Get(ctx, t.StorageID, t.OriginalPath); err == nil {
+		return nil, ErrExist
+	} else if !errors.Is(err, ErrNotExist) {
+		return nil, err
+	}
+	if _, err := s.parentDir(ctx, t.StorageID, t.OriginalPath); err != nil {
+		return nil, err
+	}
+	be, err := s.Backend(ctx, t.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := backendTree(ctx, be, t.BlobPath)
+	if err != nil {
+		return nil, err
+	}
+	o := operation{Kind: "restore", FileID: t.RootFileID, SrcSID: t.StorageID, SrcPath: t.BlobPath,
+		DstSID: t.StorageID, DstPath: t.OriginalPath, ActorID: ownerID,
+		Details: operationDetails{TrashID: t.ID, Fingerprint: fingerprint(tree)}}
+	if err := s.beginOperation(ctx, &o); err != nil {
+		return nil, err
+	}
+	if err := be.Rename(ctx, o.SrcPath, o.DstPath); err != nil {
+		return nil, err
+	}
+	if err := s.finishRestore(ctx, o); err != nil {
+		return nil, err
+	}
+	return s.ByID(ctx, o.FileID)
+}
+
+func (s *Service) finishRestore(ctx context.Context, o operation) error {
+	return s.DB.InTx(ctx, func(tx *db.Tx) error {
+		e, err := row(ctx, tx, o.SrcSID, o.SrcPath)
+		if err != nil {
+			return err
+		}
+		parent, err := row(ctx, tx, o.DstSID, parentOf(o.DstPath))
+		if err != nil {
+			return err
+		}
+		if err := relocate(ctx, tx, e, o.DstSID, o.DstPath, parent.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM trash WHERE id = ?`, o.Details.TrashID); err != nil {
+			return err
+		}
+		if err := bump(ctx, tx, o.DstSID, parent.Path, e.Size); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM file_operations WHERE id = ?`, o.ID)
+		return err
+	})
+}
+
+func copyBetween(ctx context.Context, src storage.Backend, sp string, dst storage.Backend, dp string) error {
+	i, err := src.Stat(ctx, sp)
+	if err != nil {
+		return err
+	}
+	if !i.IsDir {
+		f, err := src.Open(ctx, sp)
+		if err != nil {
+			return err
+		}
+		_, writeErr := dst.Write(ctx, dp, f, i.Size, i.MTime)
+		return errors.Join(writeErr, f.Close())
+	}
+	if err := dst.Mkdir(ctx, dp); err != nil {
+		return err
+	}
+	kids, err := src.List(ctx, sp)
+	if err != nil {
+		return err
+	}
+	for _, k := range kids {
+		if err := copyBetween(ctx, src, path.Join(sp, k.Name), dst, path.Join(dp, k.Name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) MoveTo(ctx context.Context, src *Entry, dstSID int64, dst string, overwrite bool) (*Entry, bool, error) {
+	return s.transfer(ctx, src, dstSID, dst, overwrite, true)
+}
+
+func (s *Service) CopyTo(ctx context.Context, src *Entry, dstSID int64, dst string, overwrite bool) (*Entry, bool, error) {
+	return s.transfer(ctx, src, dstSID, dst, overwrite, false)
+}
+
+func (s *Service) transfer(ctx context.Context, src *Entry, dstSID int64, dst string, overwrite, move bool) (*Entry, bool, error) {
+	if src.Path == "" || internal(src.Path) || dst == "" || internal(dst) ||
+		(src.StorageID == dstSID && (dst == src.Path || strings.HasPrefix(dst, src.Path+"/") || strings.HasPrefix(src.Path, dst+"/"))) {
+		return nil, false, ErrInvalid
+	}
+	if _, err := s.parentDir(ctx, dstSID, dst); err != nil {
+		return nil, false, err
+	}
+	old, err := s.Get(ctx, dstSID, dst)
+	if err != nil && !errors.Is(err, ErrNotExist) {
+		return nil, false, err
+	}
+	if old != nil && !overwrite {
+		return nil, false, ErrExist
+	}
+	srcBE, err := s.Backend(ctx, src.StorageID)
+	if err != nil {
+		return nil, false, err
+	}
+	dstBE, err := s.Backend(ctx, dstSID)
+	if err != nil {
+		return nil, false, err
+	}
+	t, err := backendTree(ctx, srcBE, src.Path)
+	if err != nil {
+		return nil, false, err
+	}
+	o := operation{ID: randHex(16), Kind: "copy", FileID: src.ID, SrcSID: src.StorageID, SrcPath: src.Path,
+		DstSID: dstSID, DstPath: dst, Details: operationDetails{Old: old, Fingerprint: fingerprint(t)}}
+	if move {
+		o.Kind = "move"
+	}
+	if old != nil {
+		o.Details.BackupPath = storage.Internal + "/tmp/" + o.ID + "/old"
+		if !old.IsDir && !src.IsDir {
+			o.Details.BackupPath = storage.Internal + "/versions/" + o.ID + "-replaced"
+		}
+	}
+	if err := ensureDir(ctx, dstBE, parentOf(o.stage())); err != nil {
+		return nil, false, err
+	}
+	if old != nil {
+		if err := ensureDir(ctx, dstBE, parentOf(o.Details.BackupPath)); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := s.beginOperation(ctx, &o); err != nil {
+		return nil, false, err
+	}
+	if src.StorageID == dstSID {
+		err = srcBE.Copy(ctx, src.Path, o.stage())
+	} else {
+		err = copyBetween(ctx, srcBE, src.Path, dstBE, o.stage())
+	}
+	if err != nil {
+		return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+	}
+	staged, err := verifyTree(ctx, dstBE, o.stage(), o.Details.Fingerprint)
+	if err != nil {
+		return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+	}
+	if old != nil {
+		if err := dstBE.Rename(ctx, dst, o.Details.BackupPath); err != nil {
+			return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+		}
+	}
+	if err := dstBE.Rename(ctx, o.stage(), dst); err != nil {
+		return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+	}
+	if err := s.commitTransfer(ctx, &o, staged); err != nil {
+		return nil, false, errors.Join(err, s.rollbackTransfer(context.WithoutCancel(ctx), o))
+	}
+	if err := s.cleanupTransfer(ctx, o); err != nil {
+		return nil, false, err
+	}
+	e, err := s.Get(ctx, dstSID, dst)
+	return e, old == nil, err
+}
+
+func (s *Service) commitTransfer(ctx context.Context, o *operation, staged tree) error {
+	return s.DB.InTx(ctx, func(tx *db.Tx) error {
+		parent, err := row(ctx, tx, o.DstSID, parentOf(o.DstPath))
+		if err != nil {
+			return err
+		}
+		var moved *Entry
+		if o.Kind == "move" {
+			moved, err = row(ctx, tx, o.SrcSID, o.SrcPath)
+			if err != nil {
+				return err
+			}
+		}
+		var previous []Version
+		if old := o.Details.Old; old != nil {
+			if !old.IsDir && !staged.info.IsDir {
+				rows, err := tx.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at FROM versions WHERE file_id = ?`, old.ID)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var v Version
+					if err := rows.Scan(&v.ID, &v.FileID, &v.StorageID, &v.BlobPath, &v.Size, &v.MTime, &v.Checksum, &v.CreatedAt); err != nil {
+						rows.Close()
+						return err
+					}
+					previous = append(previous, v)
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+			}
+			if err := deleteTree(ctx, tx, o.DstSID, o.DstPath); err != nil {
+				return err
+			}
+		}
+		if moved != nil {
+			if err := relocate(ctx, tx, moved, o.DstSID, o.DstPath, parent.ID); err != nil {
+				return err
+			}
+			o.Details.NewID = moved.ID
+			if err := bump(ctx, tx, o.SrcSID, parentOf(o.SrcPath), -moved.Size); err != nil {
+				return err
+			}
+		} else {
+			if err := insertTree(ctx, tx, o.DstSID, parent.ID, o.DstPath, staged); err != nil {
+				return err
+			}
+			e, err := row(ctx, tx, o.DstSID, o.DstPath)
+			if err != nil {
+				return err
+			}
+			o.Details.NewID = e.ID
+		}
+		delta := staged.size
+		if old := o.Details.Old; old != nil {
+			delta -= old.Size
+			if !old.IsDir && !staged.info.IsDir {
+				previous = append(previous, Version{StorageID: o.DstSID, BlobPath: o.Details.BackupPath,
+					Size: old.Size, MTime: old.MTime, Checksum: old.Checksum, CreatedAt: time.Now().Unix()})
+				for _, v := range previous {
+					if _, err := tx.Exec(ctx, `INSERT INTO versions (file_id, storage_id, blob_path, size, mtime, checksum, created_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?)`, o.Details.NewID, v.StorageID, v.BlobPath, v.Size, v.MTime, v.Checksum, v.CreatedAt); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := bump(ctx, tx, o.DstSID, parent.Path, delta); err != nil {
+			return err
+		}
+		return operationPhase(ctx, tx, o, "committed")
+	})
+}
+
+func (s *Service) rollbackTransfer(ctx context.Context, o operation) error {
+	be, err := s.Backend(ctx, o.DstSID)
+	if err != nil {
+		return err
+	}
+	if old := o.Details.Old; old != nil {
+		if _, err := be.Stat(ctx, o.Details.BackupPath); err == nil {
+			if err := be.Remove(ctx, o.DstPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if err := be.Rename(ctx, o.Details.BackupPath, o.DstPath); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	} else if _, err := be.Stat(ctx, o.stage()); errors.Is(err, fs.ErrNotExist) {
+		if err := be.Remove(ctx, o.DstPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	if err := be.Remove(ctx, parentOf(o.stage())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return s.forgetOperation(ctx, o)
+}
+
+func (s *Service) cleanupTransfer(ctx context.Context, o operation) error {
+	be, err := s.Backend(ctx, o.DstSID)
+	if err != nil {
+		return err
+	}
+	if o.Kind == "move" {
+		src, err := s.Backend(ctx, o.SrcSID)
+		if err != nil {
+			return err
+		}
+		if err := src.Remove(ctx, o.SrcPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	if err := be.Remove(ctx, parentOf(o.stage())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return s.forgetOperation(ctx, o)
+}
+
+// Recover completes committed transfers and repairs byte/metadata transitions interrupted by a restart.
+func (s *Service) Recover(ctx context.Context) error {
+	rows, err := s.DB.Query(ctx, `SELECT id, kind, file_id, src_storage_id, src_path, dst_storage_id, dst_path, actor_id, created_at, details
+		FROM file_operations ORDER BY created_at, id`)
+	if err != nil {
+		return err
+	}
+	var pending []operation
+	for rows.Next() {
+		var o operation
+		var details string
+		if err := rows.Scan(&o.ID, &o.Kind, &o.FileID, &o.SrcSID, &o.SrcPath, &o.DstSID, &o.DstPath, &o.ActorID, &o.CreatedAt, &details); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := json.Unmarshal([]byte(details), &o.Details); err != nil {
+			rows.Close()
+			return fmt.Errorf("operation %s: %w", o.ID, err)
+		}
+		pending = append(pending, o)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, o := range pending {
+		var err error
+		switch o.Kind {
+		case "move", "copy":
+			if o.Details.Phase == "committed" {
+				err = s.cleanupTransfer(ctx, o)
+			} else {
+				err = s.rollbackTransfer(ctx, o)
+			}
+		case "trash", "restore":
+			be, openErr := s.Backend(ctx, o.DstSID)
+			if openErr != nil {
+				return openErr
+			}
+			if _, statErr := be.Stat(ctx, o.DstPath); errors.Is(statErr, fs.ErrNotExist) {
+				if _, srcErr := be.Stat(ctx, o.SrcPath); srcErr != nil {
+					return fmt.Errorf("operation %s lost both paths: %w", o.ID, srcErr)
+				}
+				err = s.forgetOperation(ctx, o)
+			} else if statErr != nil {
+				err = statErr
+			} else if _, err = verifyTree(ctx, be, o.DstPath, o.Details.Fingerprint); err == nil {
+				if err = be.Remove(ctx, o.SrcPath); err == nil || errors.Is(err, fs.ErrNotExist) {
+					if o.Kind == "trash" {
+						err = s.finishTrash(ctx, o)
+					} else {
+						err = s.finishRestore(ctx, o)
+					}
+				}
+			}
+		default:
+			err = fmt.Errorf("unknown operation %q", o.Kind)
+		}
+		if err != nil {
+			return fmt.Errorf("recover %s %s: %w", o.Kind, o.ID, err)
+		}
+	}
+	return nil
+}
+
+// Prune permanently removes expired history. Nonpositive ages disable that class of retention.
+func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration) error {
+	if versionAge > 0 {
+		rows, err := s.DB.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at FROM versions WHERE created_at < ?`, time.Now().Add(-versionAge).Unix())
+		if err != nil {
+			return err
+		}
+		var expired []Version
+		for rows.Next() {
+			var v Version
+			if err := rows.Scan(&v.ID, &v.FileID, &v.StorageID, &v.BlobPath, &v.Size, &v.MTime, &v.Checksum, &v.CreatedAt); err != nil {
+				rows.Close()
+				return err
+			}
+			expired = append(expired, v)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, v := range expired {
+			if err := s.underLock(ctx, v.StorageID, func() error { return s.removeVersion(ctx, v) }); err != nil {
+				return err
+			}
+		}
+	}
+	if trashAge <= 0 {
+		return nil
+	}
+	rows, err := s.DB.Query(ctx, `SELECT `+trashCols+` FROM trash WHERE deleted_at < ?`, time.Now().Add(-trashAge).Unix())
+	if err != nil {
+		return err
+	}
+	var expired []TrashEntry
+	for rows.Next() {
+		t, err := scanTrash(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		expired = append(expired, *t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, t := range expired {
+		if err := s.underLock(ctx, t.StorageID, func() error { return s.PurgeTrash(ctx, t) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// underLock runs fn holding the storage's lock when the VFS has set one.
+func (s *Service) underLock(ctx context.Context, sid int64, fn func() error) error {
+	if s.Lock == nil {
+		return fn()
+	}
+	unlock, err := s.Lock(ctx, sid)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+// PurgeTrash permanently removes one trash item: its blobs, versions and cache rows. Authorization belongs to the caller's VFS.
+func (s *Service) PurgeTrash(ctx context.Context, t TrashEntry) error {
+	be, err := s.Backend(ctx, t.StorageID)
+	if err != nil {
+		return err
+	}
+	if err := be.Remove(ctx, t.BlobPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	lo, hi := subtree(t.BlobPath)
+	vr, err := s.DB.Query(ctx, `SELECT versions.id, versions.file_id, versions.storage_id, versions.blob_path, versions.size, versions.mtime, versions.checksum, versions.created_at
+		FROM versions JOIN filecache ON versions.file_id = filecache.id WHERE filecache.storage_id = ? AND (filecache.path = ? OR (filecache.path >= ? AND filecache.path < ?))`, t.StorageID, t.BlobPath, lo, hi)
+	if err != nil {
+		return err
+	}
+	var versions []Version
+	for vr.Next() {
+		var v Version
+		if err := vr.Scan(&v.ID, &v.FileID, &v.StorageID, &v.BlobPath, &v.Size, &v.MTime, &v.Checksum, &v.CreatedAt); err != nil {
+			vr.Close()
+			return err
+		}
+		versions = append(versions, v)
+	}
+	if err := vr.Err(); err != nil {
+		vr.Close()
+		return err
+	}
+	vr.Close()
+	for _, v := range versions {
+		if err := s.removeVersion(ctx, v); err != nil {
+			return err
+		}
+	}
+	if err := s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM trash WHERE id = ?`, t.ID); err != nil {
+			return err
+		}
+		return deleteTree(ctx, tx, t.StorageID, t.BlobPath)
+	}); err != nil {
+		return err
+	}
+	return nil
+}

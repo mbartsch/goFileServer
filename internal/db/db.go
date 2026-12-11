@@ -1,0 +1,190 @@
+// Package db wraps database/sql for SQLite and PostgreSQL.
+// Queries are written with '?' placeholders and rewritten to $n for Postgres.
+package db
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema
+var schemaFS embed.FS
+
+type DB struct {
+	*sql.DB
+	PG bool
+}
+
+func Open(driver, dsn string) (*DB, error) {
+	var d *DB
+	switch driver {
+	case "sqlite":
+		q := url.Values{}
+		q.Add("_pragma", "busy_timeout(10000)")
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "foreign_keys(1)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+		q.Set("_txlock", "immediate") // take the write lock at BEGIN, avoids upgrade deadlocks
+		raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dsn)+"?"+q.Encode())
+		if err != nil {
+			return nil, err
+		}
+		d = &DB{DB: raw}
+	case "postgres":
+		raw, err := sql.Open("pgx", dsn)
+		if err != nil {
+			return nil, err
+		}
+		d = &DB{DB: raw, PG: true}
+	default:
+		return nil, fmt.Errorf("unknown driver %q", driver)
+	}
+	if err := d.Ping(); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// rebind turns ? into $1, $2… for Postgres. Queries never contain literal '?'.
+func (d *DB) rebind(q string) string {
+	if !d.PG {
+		return q
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range q {
+		if r == '?' {
+			n++
+			b.WriteString("$" + strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (d *DB) Exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	return d.DB.ExecContext(ctx, d.rebind(q), args...)
+}
+func (d *DB) Query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	return d.DB.QueryContext(ctx, d.rebind(q), args...)
+}
+func (d *DB) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
+	return d.DB.QueryRowContext(ctx, d.rebind(q), args...)
+}
+
+// Tx is a transaction with the same rebinding helpers.
+type Tx struct {
+	*sql.Tx
+	d *DB
+}
+
+func (d *DB) InTx(ctx context.Context, fn func(*Tx) error) error {
+	t, err := d.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(&Tx{t, d}); err != nil {
+		t.Rollback()
+		return err
+	}
+	return t.Commit()
+}
+
+// Lock serializes writers on key until the transaction ends.
+// SQLite needs nothing: _txlock=immediate already makes write transactions exclusive.
+func (t *Tx) Lock(ctx context.Context, key int64) error {
+	if !t.d.PG {
+		return nil
+	}
+	_, err := t.Tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, key)
+	return err
+}
+
+func (t *Tx) Exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	return t.Tx.ExecContext(ctx, t.d.rebind(q), args...)
+}
+func (t *Tx) Query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	return t.Tx.QueryContext(ctx, t.d.rebind(q), args...)
+}
+func (t *Tx) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
+	return t.Tx.QueryRowContext(ctx, t.d.rebind(q), args...)
+}
+
+// Migrate applies schema/<dialect>/NNN_*.sql files not yet applied, in order.
+func (d *DB) Migrate(ctx context.Context) error {
+	dialect := "sqlite"
+	if d.PG {
+		dialect = "postgres"
+	}
+	if _, err := d.Exec(ctx, `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	cur := 0
+	var v string
+	if err := d.QueryRow(ctx, `SELECT v FROM meta WHERE k = 'schema_version'`).Scan(&v); err == nil {
+		cur, _ = strconv.Atoi(v)
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+	files, err := schemaFS.ReadDir("schema/" + dialect)
+	if err != nil {
+		return err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name() < files[j].Name() })
+	for _, f := range files {
+		n, err := strconv.Atoi(strings.SplitN(f.Name(), "_", 2)[0])
+		if err != nil || n <= cur {
+			continue
+		}
+		body, err := schemaFS.ReadFile("schema/" + dialect + "/" + f.Name())
+		if err != nil {
+			return err
+		}
+		err = d.InTx(ctx, func(tx *Tx) error {
+			// Statements are separated by ';' at line end; schema files contain no other semicolons.
+			for _, stmt := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), ";\n") {
+				if strings.TrimSpace(stmt) == "" {
+					continue
+				}
+				if _, err := tx.Exec(ctx, stmt); err != nil {
+					return fmt.Errorf("%s: %w", f.Name(), err)
+				}
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO meta (k, v) VALUES ('schema_version', ?)
+				ON CONFLICT (k) DO UPDATE SET v = excluded.v`, strconv.Itoa(n))
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Meta reads a value from the meta table, creating it with mk() on first use.
+func (d *DB) Meta(ctx context.Context, key string, mk func() string) (string, error) {
+	var v string
+	err := d.QueryRow(ctx, `SELECT v FROM meta WHERE k = ?`, key).Scan(&v)
+	if err == nil {
+		return v, nil
+	}
+	if err != sql.ErrNoRows {
+		return "", err
+	}
+	if _, err := d.Exec(ctx, `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO NOTHING`, key, mk()); err != nil {
+		return "", err
+	}
+	return v, d.QueryRow(ctx, `SELECT v FROM meta WHERE k = ?`, key).Scan(&v)
+}

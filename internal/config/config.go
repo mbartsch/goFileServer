@@ -1,0 +1,155 @@
+// Package config loads the YAML config file.
+package config
+
+import (
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+var oidcID = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
+
+type Config struct {
+	Listen  string `yaml:"listen"`
+	BaseURL string `yaml:"base_url"` // public URL, e.g. https://cloud.example.com
+	DataDir string `yaml:"data_dir"`
+	Redis   string `yaml:"redis_url"` // empty = DB-backed kv; may hold a password, never log it
+	// Reverse proxies whose X-Forwarded-For is trusted for client IPs (login throttling), e.g. ["10.0.0.0/8"].
+	TrustedProxiesRaw []string       `yaml:"trusted_proxies"`
+	TrustedProxies    []netip.Prefix `yaml:"-"`
+	OIDC              []OIDCProvider `yaml:"oidc"`
+	Retention         struct {
+		VersionDays int `yaml:"version_days"`
+		TrashDays   int `yaml:"trash_days"`
+	} `yaml:"retention"`
+
+	// Chunked-upload limits in MiB; 0 = built-in default (1024 per chunk, 20480 staged per user).
+	Uploads struct {
+		MaxChunkMB  int64  `yaml:"max_chunk_mb"`
+		MaxStagedMB int64  `yaml:"max_staged_mb"`
+		TempDir     string `yaml:"temp_dir"` // chunk staging and upload spooling; default <data_dir>/uploads (see UploadTempDir)
+	} `yaml:"uploads"`
+
+	Database struct {
+		Driver string `yaml:"driver"` // sqlite | postgres
+		DSN    string `yaml:"dsn"`
+	} `yaml:"database"`
+}
+
+type OIDCProvider struct {
+	ID               string   `yaml:"id"`
+	Name             string   `yaml:"name"`
+	IssuerURL        string   `yaml:"issuer_url"`
+	ClientID         string   `yaml:"client_id"`
+	ClientSecret     string   `yaml:"client_secret"`
+	Scopes           []string `yaml:"scopes"`
+	UsernameClaim    string   `yaml:"username_claim"`
+	DisplayNameClaim string   `yaml:"display_name_claim"`
+	EmailClaim       string   `yaml:"email_claim"`
+	GroupsClaim      string   `yaml:"groups_claim"`
+	AdminGroups      []string `yaml:"admin_groups"`
+	AdminClaim       string   `yaml:"admin_claim"`
+}
+
+// UploadTempDir is where chunked uploads are staged and upload bodies are spooled: uploads.temp_dir, else <data_dir>/uploads.
+func (c *Config) UploadTempDir() string {
+	d := c.Uploads.TempDir
+	if d == "" {
+		d = filepath.Join(c.DataDir, "uploads")
+	}
+	if abs, err := filepath.Abs(d); err == nil {
+		return abs
+	}
+	return d
+}
+
+func Load(path string) (*Config, error) {
+	c := &Config{Listen: ":8080", DataDir: "./data"}
+	if path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := yaml.Unmarshal(b, c); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	if c.BaseURL == "" {
+		c.BaseURL = os.Getenv("NCCLONE_BASE_URL")
+	}
+	if c.Redis == "" {
+		c.Redis = os.Getenv("NCCLONE_REDIS_URL")
+	}
+	if c.Uploads.MaxChunkMB < 0 || c.Uploads.MaxStagedMB < 0 || c.Uploads.MaxChunkMB > 1<<30 || c.Uploads.MaxStagedMB > 1<<30 {
+		return nil, fmt.Errorf("uploads.max_chunk_mb and uploads.max_staged_mb must be between 0 and %d", 1<<30)
+	}
+	if c.BaseURL == "" {
+		return nil, fmt.Errorf("base_url is required (config file or NCCLONE_BASE_URL)")
+	}
+	for _, s := range c.TrustedProxiesRaw {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			a, aerr := netip.ParseAddr(s)
+			if aerr != nil {
+				return nil, fmt.Errorf("trusted_proxies: %q is not an IP or CIDR", s)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		c.TrustedProxies = append(c.TrustedProxies, p)
+	}
+	u, err := url.Parse(c.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("base_url must be an absolute http(s) URL")
+	}
+	c.BaseURL = strings.TrimRight(c.BaseURL, "/")
+	if c.DataDir, err = filepath.Abs(c.DataDir); err != nil {
+		return nil, err
+	}
+	switch c.Database.Driver {
+	case "", "sqlite":
+		c.Database.Driver = "sqlite"
+		if c.Database.DSN == "" {
+			c.Database.DSN = filepath.Join(c.DataDir, "ncclone.db")
+		}
+	case "postgres":
+		if c.Database.DSN == "" {
+			return nil, fmt.Errorf("database.dsn is required for postgres")
+		}
+	default:
+		return nil, fmt.Errorf("database.driver must be sqlite or postgres")
+	}
+	seen := map[string]bool{}
+	for _, o := range c.OIDC {
+		if seen[o.ID] {
+			return nil, fmt.Errorf("oidc: duplicate id %q", o.ID)
+		}
+		seen[o.ID] = true
+		if err := o.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// Validate checks a provider the same way for the config file and the admin page.
+func (o OIDCProvider) Validate() error {
+	if !oidcID.MatchString(o.ID) {
+		return fmt.Errorf("oidc: id %q must match [a-z0-9_-]{1,40}", o.ID)
+	}
+	if u, err := url.Parse(o.IssuerURL); err != nil || u.Host == "" || (u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") {
+		return fmt.Errorf("oidc %s: issuer_url must be an https URL", o.ID)
+	}
+	if o.ClientID == "" {
+		return fmt.Errorf("oidc %s: client_id is required", o.ID)
+	}
+	return nil
+}
+
+// Secure reports whether the public URL is https (for cookie flags).
+func (c *Config) Secure() bool { return strings.HasPrefix(c.BaseURL, "https://") }

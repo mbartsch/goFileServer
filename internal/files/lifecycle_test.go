@@ -1,0 +1,368 @@
+package files
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"ncclone/internal/db"
+	"ncclone/internal/storage"
+)
+
+func lifecycleService(t *testing.T) (*Service, int64, int64) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(ctx, d, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	var sid, uid int64
+	err = d.InTx(ctx, func(tx *db.Tx) error {
+		var err error
+		sid, err = s.CreateHome(ctx, tx, "test")
+		if err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `INSERT INTO users (username, home_storage_id, created_at) VALUES ('test', ?, 1) RETURNING id`, sid).Scan(&uid)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, sid, uid
+}
+
+func putText(t *testing.T, s *Service, sid int64, p, text string) *Entry {
+	t.Helper()
+	e, _, err := s.Put(context.Background(), sid, p, strings.NewReader(text), int64(len(text)), 1700000000, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func readText(t *testing.T, s *Service, sid int64, p string) string {
+	t.Helper()
+	be, err := s.Backend(context.Background(), sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := be.Open(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+var errBackend = errors.New("backend failed")
+
+type brokenTransfer struct{ storage.Backend }
+
+func (b brokenTransfer) Copy(context.Context, string, string) error   { return errBackend }
+func (b brokenTransfer) Rename(context.Context, string, string) error { return errBackend }
+func (b brokenTransfer) Write(context.Context, string, io.Reader, int64, time.Time) (storage.Info, error) {
+	return storage.Info{}, errBackend
+}
+
+func TestFailedTransferPreservesDestination(t *testing.T) {
+	for _, method := range []string{"MOVE", "COPY"} {
+		t.Run(method, func(t *testing.T) {
+			s, sid, _ := lifecycleService(t)
+			src := putText(t, s, sid, "source.txt", "source")
+			putText(t, s, sid, "target.txt", "previous destination")
+			be, err := s.Backend(context.Background(), sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.backends[sid] = brokenTransfer{be}
+			op := s.Move
+			if method == "COPY" {
+				op = s.Copy
+			}
+			if _, _, err := op(context.Background(), src, "target.txt", true); !errors.Is(err, errBackend) {
+				t.Fatalf("got %v, want backend failure", err)
+			}
+			if got := readText(t, s, sid, "target.txt"); got != "previous destination" {
+				t.Fatalf("destination changed to %q", got)
+			}
+			if got := readText(t, s, sid, "source.txt"); got != "source" {
+				t.Fatalf("source changed to %q", got)
+			}
+		})
+	}
+}
+
+func TestVersionsRestoreAndFailedUpload(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	first := putText(t, s, sid, "note.txt", "first")
+	second := putText(t, s, sid, "note.txt", "second")
+	if first.ID != second.ID {
+		t.Fatal("overwrite changed file ID")
+	}
+	versions, err := s.Versions(ctx, first.ID)
+	if err != nil || len(versions) != 1 {
+		t.Fatalf("versions: %+v, %v", versions, err)
+	}
+	if got := readText(t, s, sid, versions[0].BlobPath); got != "first" {
+		t.Fatalf("version has %q", got)
+	}
+	if _, _, err := s.Put(ctx, sid, "note.txt", strings.NewReader("short"), 99, 0, ""); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short upload: %v", err)
+	}
+	if got := readText(t, s, sid, "note.txt"); got != "second" {
+		t.Fatalf("failed upload replaced original with %q", got)
+	}
+	unchanged, err := s.Versions(ctx, first.ID)
+	if err != nil || len(unchanged) != 1 {
+		t.Fatalf("failed upload left a redundant version: %+v, %v", unchanged, err)
+	}
+	restored, err := s.RestoreVersion(ctx, first.ID, versions[0].ID)
+	if err != nil || restored.ID != first.ID {
+		t.Fatalf("restore: %+v, %v", restored, err)
+	}
+	if got := readText(t, s, sid, "note.txt"); got != "first" {
+		t.Fatalf("restored %q", got)
+	}
+	versions, err = s.Versions(ctx, first.ID)
+	if err != nil || len(versions) != 2 || readText(t, s, sid, versions[0].BlobPath) != "second" {
+		t.Fatalf("restore did not preserve replaced content: %+v, %v", versions, err)
+	}
+}
+
+func TestTrashRestoresTreeIDsAndRejectsCollisions(t *testing.T) {
+	ctx := context.Background()
+	s, sid, uid := lifecycleService(t)
+	dir, err := s.Mkdir(ctx, sid, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := putText(t, s, sid, "docs/a.txt", "child")
+	dir, err = s.Get(ctx, sid, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tomb, err := s.Trash(ctx, dir, uid, "mounted/docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tomb.RootFileID != dir.ID || tomb.ViewPath != "mounted/docs" {
+		t.Fatalf("wrong trash identity: %+v", tomb)
+	}
+	if _, err := s.Get(ctx, sid, "docs"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("deleted tree is visible: %v", err)
+	}
+	if _, err := s.Get(ctx, sid, tomb.BlobPath); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("internal tree is accessible: %v", err)
+	}
+	root, err := s.Get(ctx, sid, "")
+	if err != nil || root.Size != 0 {
+		t.Fatalf("trash charged as live bytes: %+v, %v", root, err)
+	}
+	kids, err := s.Children(ctx, root)
+	if err != nil || len(kids) != 0 {
+		t.Fatalf("trash appeared in listing: %+v, %v", kids, err)
+	}
+	if items, err := s.TrashItems(ctx, uid+1); err != nil || len(items) != 0 {
+		t.Fatalf("other owner sees trash: %+v, %v", items, err)
+	}
+	if _, err := s.RestoreTrash(ctx, uid+1, tomb.ID); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("other owner restored trash: %v", err)
+	}
+	putText(t, s, sid, "docs", "collision")
+	if _, err := s.RestoreTrash(ctx, uid, tomb.ID); !errors.Is(err, ErrExist) {
+		t.Fatalf("restore overwrote collision: %v", err)
+	}
+	collision, err := s.Get(ctx, sid, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, collision); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := s.RestoreTrash(ctx, uid, tomb.ID)
+	if err != nil || restored.ID != dir.ID {
+		t.Fatalf("restored root: %+v, %v", restored, err)
+	}
+	gotChild, err := s.Get(ctx, sid, "docs/a.txt")
+	if err != nil || gotChild.ID != child.ID || readText(t, s, sid, "docs/a.txt") != "child" {
+		t.Fatalf("restored child: %+v, %v", gotChild, err)
+	}
+	items, err := s.TrashItems(ctx, uid)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("restored item still in trash: %+v, %v", items, err)
+	}
+}
+
+func TestCrossStorageMoveKeepsIDsAndCopyGetsNewIDs(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	var dstSID int64
+	if err := s.DB.InTx(ctx, func(tx *db.Tx) error {
+		var err error
+		dstSID, err = s.CreateHome(ctx, tx, "other")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Mkdir(ctx, sid, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	child := putText(t, s, sid, "docs/note.txt", "cross storage")
+	source, err := s.Get(ctx, sid, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, created, err := s.CopyTo(ctx, source, dstSID, "copy", false)
+	if err != nil || !created || copied.ID == source.ID {
+		t.Fatalf("copy: %+v, %v, %v", copied, created, err)
+	}
+	if got := readText(t, s, dstSID, "copy/note.txt"); got != "cross storage" {
+		t.Fatalf("copy contents %q", got)
+	}
+	moved, created, err := s.MoveTo(ctx, source, dstSID, "moved", false)
+	if err != nil || !created || moved.ID != source.ID {
+		t.Fatalf("move: %+v, %v, %v", moved, created, err)
+	}
+	got, err := s.Get(ctx, dstSID, "moved/note.txt")
+	if err != nil || got.ID != child.ID {
+		t.Fatalf("child ID changed: %+v, %v", got, err)
+	}
+	if _, err := s.Get(ctx, sid, "docs"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("source still present: %v", err)
+	}
+	root, err := s.Get(ctx, sid, "")
+	if err != nil || root.Size != 0 {
+		t.Fatalf("source size: %+v, %v", root, err)
+	}
+	root, err = s.Get(ctx, dstSID, "")
+	if err != nil || root.Size != int64(2*len("cross storage")) {
+		t.Fatalf("destination size: %+v, %v", root, err)
+	}
+}
+
+func TestTransferOverwritePreservesPreviousDestinationVersions(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	putText(t, s, sid, "target", "oldest")
+	putText(t, s, sid, "target", "previous")
+	src := putText(t, s, sid, "source", "new")
+	got, created, err := s.Move(ctx, src, "target", true)
+	if err != nil || created || got.ID != src.ID {
+		t.Fatalf("move: %+v, %t, %v", got, created, err)
+	}
+	versions, err := s.Versions(ctx, got.ID)
+	if err != nil || len(versions) != 2 {
+		t.Fatalf("versions: %+v, %v", versions, err)
+	}
+	if readText(t, s, versions[0].StorageID, versions[0].BlobPath) != "previous" ||
+		readText(t, s, versions[1].StorageID, versions[1].BlobPath) != "oldest" {
+		t.Fatalf("previous destination history was not retained: %+v", versions)
+	}
+}
+
+func TestRecoveryCompletesInterruptedTrash(t *testing.T) {
+	ctx := context.Background()
+	s, sid, uid := lifecycleService(t)
+	e := putText(t, s, sid, "recover.txt", "recover me")
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDir(ctx, be, ".ncc/trash"); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := backendTree(ctx, be, e.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := operation{Kind: "trash", FileID: e.ID, SrcSID: sid, SrcPath: e.Path, DstSID: sid,
+		DstPath: ".ncc/trash/interrupted", ActorID: uid, Details: operationDetails{ViewPath: e.Path, Fingerprint: fingerprint(tree)}}
+	if err := s.beginOperation(ctx, &o); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.Rename(ctx, e.Path, o.DstPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.TrashItems(ctx, uid)
+	if err != nil || len(items) != 1 || items[0].RootFileID != e.ID {
+		t.Fatalf("recovered trash: %+v, %v", items, err)
+	}
+	if _, err := s.RestoreTrash(ctx, uid, items[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := readText(t, s, sid, "recover.txt"); got != "recover me" {
+		t.Fatalf("recovered %q", got)
+	}
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("recovery is not idempotent: %v", err)
+	}
+}
+
+func TestPruneRemovesExpiredBytesAndMetadata(t *testing.T) {
+	ctx := context.Background()
+	s, sid, uid := lifecycleService(t)
+	first := putText(t, s, sid, "history.txt", "old")
+	putText(t, s, sid, "history.txt", "new")
+	versions, err := s.Versions(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := putText(t, s, sid, "deleted.txt", "trash")
+	tomb, err := s.Trash(ctx, e, uid, e.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(ctx, `UPDATE versions SET created_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(ctx, `UPDATE trash SET deleted_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prune(ctx, time.Hour, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{versions[0].BlobPath, tomb.BlobPath} {
+		if _, err := be.Stat(ctx, p); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expired %s still exists: %v", p, err)
+		}
+	}
+	if versions, err := s.Versions(ctx, first.ID); err != nil || len(versions) != 0 {
+		t.Fatalf("expired versions remain: %+v, %v", versions, err)
+	}
+	if items, err := s.TrashItems(ctx, uid); err != nil || len(items) != 0 {
+		t.Fatalf("expired trash remains: %+v, %v", items, err)
+	}
+	if _, err := s.ByID(ctx, tomb.RootFileID); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("expired trash metadata remains: %v", err)
+	}
+	if got := readText(t, s, sid, "history.txt"); got != "new" {
+		t.Fatalf("live bytes pruned: %q", got)
+	}
+}

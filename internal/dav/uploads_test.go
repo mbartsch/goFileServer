@@ -1,0 +1,157 @@
+package dav
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ncclone/internal/auth"
+	"ncclone/internal/db"
+	"ncclone/internal/files"
+	"ncclone/internal/users"
+	"ncclone/internal/vfs"
+)
+
+func uploadHandler(t *testing.T) (*Handler, *users.User) {
+	t.Helper()
+	dir := t.TempDir()
+	d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	ctx := context.Background()
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := files.New(ctx, d, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fs.Close)
+	us := &users.Service{DB: d, Files: fs}
+	u, err := us.Create(ctx, "alice", "", "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Handler{Files: fs, FS: vfs.New(fs, us), UploadDir: filepath.Join(dir, "uploads")}, u
+}
+
+func uploadRequest(t *testing.T, h *Handler, u *users.User, method, path, body string, status int, headers ...string) string {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r = r.WithContext(auth.With(r.Context(), &auth.Identity{User: u}))
+	for i := 0; i < len(headers); i += 2 {
+		r.Header.Set(headers[i], headers[i+1])
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != status {
+		t.Fatalf("%s %s: got %d, want %d: %s", method, path, w.Code, status, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+func TestChunkFinalizePreservesNoOverwrite(t *testing.T) {
+	h, u := uploadHandler(t)
+	const dst = "/remote.php/dav/files/alice/file.txt"
+	const up = "/remote.php/dav/uploads/alice/transfer"
+	uploadRequest(t, h, u, "PUT", dst, "old", http.StatusCreated)
+	uploadRequest(t, h, u, "MKCOL", up, "", http.StatusCreated)
+	uploadRequest(t, h, u, "PUT", up+"/1", "new", http.StatusCreated)
+	uploadRequest(t, h, u, "MOVE", up+"/.file", "", http.StatusPreconditionFailed,
+		"Destination", dst, "Overwrite", "F")
+	if got := uploadRequest(t, h, u, "GET", dst, "", http.StatusOK); got != "old" {
+		t.Fatalf("destination changed to %q", got)
+	}
+	listing := uploadRequest(t, h, u, "PROPFIND", up, "", http.StatusMultiStatus, "Depth", "1")
+	if !strings.Contains(listing, "/transfer/1</d:href>") {
+		t.Fatal("rejected finalization removed the staged chunk")
+	}
+	uploadRequest(t, h, u, "MOVE", up+"/.file", "", http.StatusNoContent, "Destination", dst)
+	if got := uploadRequest(t, h, u, "GET", dst, "", http.StatusOK); got != "new" {
+		t.Fatalf("retry produced %q", got)
+	}
+}
+
+func TestHiddenChunkNamesAreRejected(t *testing.T) {
+	h, u := uploadHandler(t)
+	const up = "/remote.php/dav/uploads/alice/transfer"
+	uploadRequest(t, h, u, "MKCOL", up, "", http.StatusCreated)
+	for _, name := range []string{".chunk", ".part-upload", ".file"} {
+		uploadRequest(t, h, u, "PUT", up+"/"+name, "hidden", http.StatusMethodNotAllowed)
+	}
+	entries, err := os.ReadDir(filepath.Join(h.UploadDir, "1", "transfer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("rejected chunks left %d staged files", len(entries))
+	}
+	uploadRequest(t, h, u, "PUT", up+"/1", "accepted", http.StatusCreated)
+	uploadRequest(t, h, u, "MOVE", up+"/.file", "", http.StatusCreated,
+		"Destination", "/remote.php/dav/files/alice/file.txt", "OC-Total-Length", "8")
+}
+
+func TestChunkFinalizeLengthMismatchKeepsStaging(t *testing.T) {
+	h, u := uploadHandler(t)
+	const up = "/remote.php/dav/uploads/alice/transfer"
+	const dst = "/remote.php/dav/files/alice/file.txt"
+	uploadRequest(t, h, u, "PUT", dst, "old", http.StatusCreated)
+	uploadRequest(t, h, u, "MKCOL", up, "", http.StatusCreated)
+	uploadRequest(t, h, u, "PUT", up+"/1", "new", http.StatusCreated)
+	uploadRequest(t, h, u, "MOVE", up+"/.file", "", http.StatusBadRequest,
+		"Destination", dst, "OC-Total-Length", "4")
+	if got := uploadRequest(t, h, u, "GET", dst, "", http.StatusOK); got != "old" {
+		t.Fatalf("destination changed to %q", got)
+	}
+	uploadRequest(t, h, u, "MOVE", up+"/.file", "", http.StatusNoContent,
+		"Destination", dst, "OC-Total-Length", "3")
+}
+
+func TestChunkReaderOpensChunksInSequence(t *testing.T) {
+	dir := t.TempDir()
+	for name, data := range map[string]string{"1": "ab", "2": "cd"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := chunks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &chunkReader{dir: dir, chunks: list}
+	defer r.Close()
+	buf := make([]byte, 1)
+	if n, err := r.Read(buf); n != 1 || err != nil || string(buf) != "a" {
+		t.Fatalf("first read: %q, n=%d, err=%v", buf, n, err)
+	}
+	// The next chunk must remain unopened until the first is exhausted.
+	if err := os.Remove(filepath.Join(dir, "2")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	if string(got) != "b" || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remaining read: %q, err=%v", got, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "1")); err != nil {
+		t.Fatalf("finished chunk remained open: %v", err)
+	}
+}
+
+func TestUploadLimitsAreConfigurable(t *testing.T) {
+	h, u := uploadHandler(t)
+	h.MaxChunk, h.MaxStaged = 4, 6
+	const up = "/remote.php/dav/uploads/alice/limits"
+	uploadRequest(t, h, u, "MKCOL", up, "", http.StatusCreated)
+	uploadRequest(t, h, u, "PUT", up+"/1", "12345", http.StatusInsufficientStorage) // over max chunk
+	uploadRequest(t, h, u, "PUT", up+"/1", "1234", http.StatusCreated)
+	uploadRequest(t, h, u, "PUT", up+"/2", "123", http.StatusInsufficientStorage) // 4 staged + 3 > 6 staged cap
+	uploadRequest(t, h, u, "PUT", up+"/2", "12", http.StatusCreated)
+}

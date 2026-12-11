@@ -1,0 +1,257 @@
+package dav
+
+import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"ncclone/internal/files"
+	"ncclone/internal/users"
+	"ncclone/internal/vfs"
+)
+
+const (
+	nsDAV = "DAV:"
+	nsOC  = "http://owncloud.org/ns"
+	nsNC  = "http://nextcloud.org/ns"
+)
+
+var prefixes = map[string]string{nsDAV: "d", nsOC: "oc", nsNC: "nc"}
+
+// parsePropfind returns the requested property names; nil means allprop.
+func parsePropfind(body io.Reader) ([]xml.Name, error) {
+	dec := xml.NewDecoder(body)
+	var names []xml.Name
+	depth, propDepth := 0, -1
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return names, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			switch {
+			case propDepth >= 0 && depth == propDepth+1:
+				names = append(names, t.Name)
+			case t.Name.Space == nsDAV && t.Name.Local == "prop" && propDepth < 0:
+				propDepth = depth
+			case t.Name.Space == nsDAV && (t.Name.Local == "allprop" || t.Name.Local == "propname"):
+				return nil, nil
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
+}
+
+func escape(s string) string {
+	var b bytes.Buffer
+	xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+type prop struct {
+	name  xml.Name
+	inner string // already-escaped inner XML
+}
+
+// props returns all properties we know for e. perms are the oc:permissions letters.
+func (h *Handler) props(e *files.Entry, u *users.User, perms string) []prop {
+	p := func(ns, local, inner string) prop { return prop{xml.Name{Space: ns, Local: local}, inner} }
+	out := []prop{
+		p(nsDAV, "getlastmodified", time.Unix(e.MTime, 0).UTC().Format(http.TimeFormat)),
+		p(nsDAV, "getetag", escape(quote(e.ETag))),
+		p(nsOC, "id", h.Files.OCID(e.ID)),
+		p(nsOC, "fileid", strconv.FormatInt(e.ID, 10)),
+		p(nsOC, "permissions", perms),
+		p(nsOC, "size", strconv.FormatInt(e.Size, 10)),
+		p(nsOC, "share-types", ""),
+		p(nsOC, "owner-id", escape(u.Username)),
+		p(nsOC, "owner-display-name", escape(u.DisplayName)),
+		p(nsOC, "favorite", "0"),
+		p(nsNC, "has-preview", "false"),
+		p(nsNC, "is-encrypted", "0"),
+	}
+	if e.IsDir {
+		return append(out,
+			p(nsDAV, "resourcetype", "<d:collection/>"),
+			p(nsDAV, "quota-used-bytes", strconv.FormatInt(e.Size, 10)),
+			p(nsDAV, "quota-available-bytes", "-3"), // -3 = unlimited in Nextcloud
+		)
+	}
+	cs := ""
+	if e.Checksum != "" {
+		cs = "<oc:checksum>" + escape(e.Checksum) + "</oc:checksum>"
+	}
+	return append(out,
+		p(nsDAV, "resourcetype", ""),
+		p(nsDAV, "getcontentlength", strconv.FormatInt(e.Size, 10)),
+		p(nsDAV, "getcontenttype", escape(contentType(e.Name))),
+		p(nsOC, "checksums", cs),
+	)
+}
+
+func elem(n xml.Name, inner string) string {
+	if pre, ok := prefixes[n.Space]; ok {
+		if inner == "" {
+			return "<" + pre + ":" + n.Local + "/>"
+		}
+		return "<" + pre + ":" + n.Local + ">" + inner + "</" + pre + ":" + n.Local + ">"
+	}
+	return `<x:` + n.Local + ` xmlns:x="` + escape(n.Space) + `"/>` // only used for unknown (404) props
+}
+
+// multistatus accumulates <d:response> elements.
+type multistatus struct{ b strings.Builder }
+
+func newMultistatus() *multistatus {
+	m := &multistatus{}
+	m.b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n" +
+		`<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">`)
+	return m
+}
+
+// add writes one response. want nil = return everything we have.
+func (m *multistatus) add(href string, have []prop, want []xml.Name) {
+	m.b.WriteString("<d:response><d:href>" + escape(href) + "</d:href>")
+	var ok, missing strings.Builder
+	if want == nil {
+		for _, p := range have {
+			ok.WriteString(elem(p.name, p.inner))
+		}
+	} else {
+		for _, n := range want {
+			found := false
+			for _, p := range have {
+				if p.name == n {
+					ok.WriteString(elem(p.name, p.inner))
+					found = true
+					break
+				}
+			}
+			if !found {
+				missing.WriteString(elem(n, ""))
+			}
+		}
+	}
+	if ok.Len() > 0 {
+		m.b.WriteString("<d:propstat><d:prop>" + ok.String() + "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>")
+	}
+	if missing.Len() > 0 {
+		m.b.WriteString("<d:propstat><d:prop>" + missing.String() + "</d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>")
+	}
+	m.b.WriteString("</d:response>")
+}
+
+func (m *multistatus) send(w http.ResponseWriter) {
+	m.b.WriteString("</d:multistatus>")
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusMultiStatus)
+	io.WriteString(w, m.b.String())
+}
+
+// href builds an escaped URL path for a user-view path.
+func (h *Handler) href(prefix, p string, dir bool) string {
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	out := h.BasePath + prefix + "/" + strings.Join(segs, "/")
+	if dir && p != "" {
+		out += "/"
+	}
+	return out
+}
+
+// depth reads the Depth header. Missing counts as 1; infinity is refused like Nextcloud does.
+func depth(w http.ResponseWriter, r *http.Request) (int, bool) {
+	switch r.Header.Get("Depth") {
+	case "0":
+		return 0, true
+	case "1", "":
+		return 1, true
+	}
+	http.Error(w, "Depth: infinity is not supported", http.StatusForbidden)
+	return 0, false
+}
+
+// permissions renders vfs bits as oc:permissions letters, the way Nextcloud's Sabre Node does:
+// S shared-with-me, R reshare, M mounted, G read, D delete, NV rename/move, W write file, CK create in folder.
+func permissions(n *vfs.Node, u *users.User) string {
+	var b strings.Builder
+	foreign := n.OwnerID != u.ID
+	if foreign && n.OwnerID != 0 {
+		b.WriteString("S")
+	}
+	if n.Permissions&vfs.SharePermission != 0 {
+		b.WriteString("R")
+	}
+	if foreign {
+		b.WriteString("M")
+	}
+	if n.Permissions&vfs.Read != 0 {
+		b.WriteString("G")
+	}
+	if n.Permissions&vfs.Delete != 0 && !n.MountRoot {
+		b.WriteString("D")
+	}
+	if n.Permissions&vfs.Update != 0 && !n.MountRoot {
+		b.WriteString("NV")
+	}
+	if n.Entry.IsDir {
+		if n.Permissions&vfs.Create != 0 {
+			b.WriteString("CK")
+		}
+	} else if n.Permissions&vfs.Update != 0 {
+		b.WriteString("W")
+	}
+	return b.String()
+}
+
+func (h *Handler) propfind(w http.ResponseWriter, r *http.Request, u *users.User, t target) {
+	d, ok := depth(w, r)
+	if !ok {
+		return
+	}
+	want, err := parsePropfind(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "bad PROPFIND body", http.StatusBadRequest)
+		return
+	}
+	var n *vfs.Node
+	var kids []*vfs.Node
+	if d == 1 {
+		n, kids, err = h.FS.Children(r.Context(), u, t.path)
+		if errors.Is(err, files.ErrNotDir) {
+			n, err = h.FS.Stat(r.Context(), u, t.path)
+		}
+	} else if t.path == "" { // the client polls the root ETag to notice on-disk changes
+		n, err = h.FS.Refresh(r.Context(), u, t.path)
+	} else {
+		n, err = h.FS.Stat(r.Context(), u, t.path)
+	}
+	if errors.Is(err, files.ErrNotExist) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	m := newMultistatus()
+	m.add(h.href(t.prefix, t.path, n.Entry.IsDir), h.props(n.Entry, u, permissions(n, u)), want)
+	for _, k := range kids {
+		m.add(h.href(t.prefix, k.ViewPath, k.Entry.IsDir), h.props(k.Entry, u, permissions(k, u)), want)
+	}
+	m.send(w)
+}

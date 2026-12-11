@@ -1,0 +1,428 @@
+package web
+
+import (
+	"errors"
+	"ncclone/internal/config"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"ncclone/internal/auth"
+	"ncclone/internal/users"
+	"ncclone/internal/vfs"
+)
+
+func (h *Handler) registerAdmin(mux *http.ServeMux) {
+	mux.HandleFunc("GET /admin", h.adminPage)
+	mux.HandleFunc("POST /admin/users", h.adminDo(h.userCreate))
+	mux.HandleFunc("POST /admin/users/{id}", h.adminDo(h.userUpdate))
+	mux.HandleFunc("POST /admin/users/{id}/delete", h.adminDo(h.userDelete))
+	mux.HandleFunc("POST /admin/apppasswords/{id}/revoke", h.adminDo(h.appPasswordRevoke))
+	mux.HandleFunc("POST /admin/groups", h.adminDo(h.groupCreate))
+	mux.HandleFunc("POST /admin/groups/{id}", h.adminDo(h.groupRename))
+	mux.HandleFunc("POST /admin/groups/{id}/delete", h.adminDo(h.groupDelete))
+	mux.HandleFunc("GET /admin/browse", h.adminBrowse)
+	mux.HandleFunc("POST /admin/folders", h.adminDo(h.folderCreate))
+	mux.HandleFunc("POST /admin/folders/{id}", h.adminDo(h.folderUpdate))
+	mux.HandleFunc("POST /admin/folders/{id}/delete", h.adminDo(h.folderDelete))
+	mux.HandleFunc("POST /admin/mounts", h.adminDoN(h.mountCreate))
+	mux.HandleFunc("POST /admin/mounts/{id}/rescan", h.adminDoN(h.mountRescan))
+	mux.HandleFunc("POST /admin/mounts/rescan", h.adminDoN(h.mountRescanAll))
+	mux.HandleFunc("POST /admin/mounts/{id}", h.adminDo(h.mountUpdate))
+	mux.HandleFunc("POST /admin/oidc", h.adminDo(h.oidcSave))
+	mux.HandleFunc("POST /admin/oidc/{id}/delete", h.adminDo(h.oidcDelete))
+	mux.HandleFunc("POST /admin/mounts/{id}/delete", h.adminDo(h.mountDelete))
+}
+
+// oidcRow carries BasePath into the shared provider form.
+type oidcRow struct {
+	config.OIDCProvider
+	BasePath string
+}
+
+type userRow struct {
+	*users.User
+	AppPasswords []users.AppPassword
+	QuotaGB      string
+	Groups       map[int64]bool
+}
+
+// adminDo guards a POST action: admin session + same origin; err becomes a message on the admin page.
+func (h *Handler) adminDo(act func(r *http.Request) error) http.HandlerFunc {
+	return h.adminDoN(func(r *http.Request) (int, error) { return -1, act(r) })
+}
+
+// adminDoN is adminDo for actions that report a count (folders rescanned); a count >= 0 is shown after the redirect.
+func (h *Handler) adminDoN(act func(r *http.Request) (int, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := h.session(r)
+		if id == nil || !id.User.IsAdmin || !h.Auth.SameOrigin(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		n, err := act(r)
+		if err != nil {
+			h.renderAdmin(w, r, id, err.Error(), http.StatusBadRequest) // admin-only page: show the reason
+			return
+		}
+		to := h.basePath() + "/admin?tab=" + adminTab(r)
+		if n >= 0 {
+			to += "&scanned=" + strconv.Itoa(n)
+		}
+		http.Redirect(w, r, to, http.StatusSeeOther)
+	}
+}
+
+// adminTab is the section to show: a POST stays on the section it changed, a GET reads ?tab=.
+func adminTab(r *http.Request) string {
+	if r.Method == http.MethodPost {
+		p := r.URL.Path
+		switch {
+		case strings.Contains(p, "/admin/mounts"):
+			return "mounts"
+		case strings.Contains(p, "/admin/groups"):
+			return "groups"
+		case strings.Contains(p, "/admin/folders"):
+			return "folders"
+		case strings.Contains(p, "/admin/oidc"):
+			return "sso"
+		}
+		return "users"
+	}
+	if t := r.URL.Query().Get("tab"); t == "groups" || t == "folders" || t == "mounts" || t == "sso" {
+		return t
+	}
+	return "users"
+}
+
+var errBadForm = errors.New("invalid form value")
+
+func (h *Handler) adminPage(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil {
+		http.Redirect(w, r, h.basePath()+"/login", http.StatusSeeOther)
+		return
+	}
+	if !id.User.IsAdmin {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	h.renderAdmin(w, r, id, "", http.StatusOK)
+}
+
+func (h *Handler) renderAdmin(w http.ResponseWriter, r *http.Request, id *auth.Identity, msg string, code int) {
+	ctx := r.Context()
+	us, err := h.Auth.Users.List(ctx)
+	if err != nil {
+		http.Error(w, "unavailable", http.StatusInternalServerError)
+		return
+	}
+	groups, _ := h.Auth.Users.Groups(ctx)
+	mounts, _ := h.FS.Mounts(ctx)
+	folders, _ := h.FS.GroupFolders(ctx)
+	saved, _ := h.Auth.Users.OIDCProviders(ctx)
+	oidcRows := []oidcRow{}
+	for _, c := range saved {
+		oidcRows = append(oidcRows, oidcRow{c, h.basePath()})
+	}
+	aps, _ := h.Auth.Users.AppPasswords(ctx)
+	rows := make([]userRow, 0, len(us))
+	for _, u := range us {
+		row := userRow{User: u, Groups: map[int64]bool{}}
+		if u.Quota >= 0 {
+			row.QuotaGB = strconv.FormatFloat(float64(u.Quota)/1e9, 'f', -1, 64)
+		}
+		for _, a := range aps {
+			if a.UserID == u.ID {
+				row.AppPasswords = append(row.AppPasswords, a)
+			}
+		}
+		if ms, err := h.Auth.Users.Memberships(ctx, u.ID); err == nil {
+			for _, g := range ms {
+				row.Groups[g.ID] = true
+			}
+		}
+		rows = append(rows, row)
+	}
+	w.WriteHeader(code)
+	h.render(w, "admin.html", map[string]any{"Active": "admin", "User": id.User, "Users": rows, "Groups": groups, "Mounts": mounts, "Folders": folderRows(folders, groups), "BaseURL": h.BaseURL, "OIDCFile": h.OIDC, "OIDCSaved": oidcRows, "NewOIDC": oidcRow{BasePath: h.basePath()}, "Message": msg, "Tab": adminTab(r), "Scanned": scanned(r)})
+}
+
+func pathID(r *http.Request) (int64, error) {
+	n, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		return 0, errBadForm
+	}
+	return n, nil
+}
+
+func (h *Handler) userCreate(r *http.Request) error {
+	_, err := h.Auth.Users.Create(r.Context(), r.FormValue("username"), r.FormValue("display_name"), r.FormValue("email"), r.FormValue("password"), r.FormValue("admin") != "")
+	return err
+}
+
+func (h *Handler) userUpdate(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	quota, err := quotaForm(r)
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	if err := h.Auth.Users.Update(ctx, id, r.FormValue("display_name"), r.FormValue("email"), r.FormValue("admin") != "", r.FormValue("disabled") != "", quota); err != nil {
+		return err
+	}
+	var gids []int64
+	for _, v := range r.Form["group"] {
+		g, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return errBadForm
+		}
+		gids = append(gids, g)
+	}
+	if err := h.Auth.Users.SetGroups(ctx, id, gids); err != nil {
+		return err
+	}
+	if pw := r.FormValue("password"); pw != "" {
+		return h.Auth.Users.SetPassword(ctx, id, pw)
+	}
+	return nil
+}
+
+func (h *Handler) groupCreate(r *http.Request) error {
+	_, err := h.Auth.Users.CreateGroup(r.Context(), r.FormValue("name"))
+	return err
+}
+
+func (h *Handler) groupDelete(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.Auth.Users.DeleteGroup(r.Context(), id)
+}
+
+// mountCreate adds a local or S3 mount; with "scan" ticked it reads the whole tree right away (count returned, else -1).
+func (h *Handler) mountCreate(r *http.Request) (int, error) {
+	var err error
+	if r.FormValue("kind") == "s3" {
+		err = h.FS.AddS3Mount(r.Context(), r.FormValue("point"), vfs.S3Mount{
+			Endpoint: strings.TrimSpace(r.FormValue("endpoint")), Bucket: strings.TrimSpace(r.FormValue("bucket")), Prefix: r.FormValue("prefix"),
+			AccessKey: r.FormValue("access_key"), SecretKey: r.FormValue("secret_key"), Region: r.FormValue("region"),
+			UseSSL: r.FormValue("use_ssl") != "", PathStyle: r.FormValue("path_style") != "",
+		}, r.FormValue("scope"), r.FormValue("scope_name"), r.FormValue("read_only") != "")
+	} else {
+		err = h.FS.AddMount(r.Context(), r.FormValue("point"), r.FormValue("root"), r.FormValue("scope"), r.FormValue("scope_name"), r.FormValue("read_only") != "")
+	}
+	if err != nil || r.FormValue("scan") == "" {
+		return -1, err
+	}
+	// shortcut: the new mount is the highest id; two admins adding at the same instant could scan each other's. Return the id from AddMount if that matters.
+	ms, err := h.FS.Mounts(r.Context())
+	if err != nil || len(ms) == 0 {
+		return -1, err
+	}
+	newest := ms[0]
+	for _, m := range ms {
+		if m.ID > newest.ID {
+			newest = m
+		}
+	}
+	return h.FS.RescanMount(r.Context(), newest.ID)
+}
+
+// mountRescan and mountRescanAll read the whole tree now, not folder by folder as users open them.
+// shortcut: runs inside the request, so a huge bucket can outlast the HTTP timeout; use `ncclone mount rescan` for those.
+func (h *Handler) mountRescan(r *http.Request) (int, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return -1, err
+	}
+	return h.FS.RescanMount(r.Context(), id)
+}
+
+func (h *Handler) mountRescanAll(r *http.Request) (int, error) { return h.FS.RescanAll(r.Context()) }
+
+func (h *Handler) mountDelete(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.FS.DeleteMount(r.Context(), id)
+}
+
+func (h *Handler) userDelete(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	if me := h.session(r); me != nil && me.User.ID == id {
+		return errors.New("you cannot delete your own account")
+	}
+	return h.Auth.Users.Delete(r.Context(), id)
+}
+
+func (h *Handler) appPasswordRevoke(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.Auth.Users.RevokeAppPassword(r.Context(), id)
+}
+
+func (h *Handler) groupRename(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.Auth.Users.RenameGroup(r.Context(), id, r.FormValue("name"))
+}
+
+func (h *Handler) mountUpdate(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.FS.UpdateMount(r.Context(), id, r.FormValue("point"), r.FormValue("path"), r.FormValue("scope"), r.FormValue("scope_name"), r.FormValue("read_only") != "")
+}
+
+// oidcSave creates or updates a provider; an empty client secret keeps the stored one.
+func (h *Handler) oidcSave(r *http.Request) error {
+	ctx := r.Context()
+	p := config.OIDCProvider{
+		ID: strings.TrimSpace(r.FormValue("id")), Name: r.FormValue("name"), IssuerURL: strings.TrimSpace(r.FormValue("issuer_url")),
+		ClientID: strings.TrimSpace(r.FormValue("client_id")), ClientSecret: r.FormValue("client_secret"),
+		Scopes: strings.Fields(r.FormValue("scopes")), UsernameClaim: r.FormValue("username_claim"), DisplayNameClaim: r.FormValue("display_name_claim"),
+		EmailClaim: r.FormValue("email_claim"), GroupsClaim: r.FormValue("groups_claim"), AdminClaim: r.FormValue("admin_claim"),
+	}
+	for _, g := range strings.Split(r.FormValue("admin_groups"), ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			p.AdminGroups = append(p.AdminGroups, g)
+		}
+	}
+	if slices.ContainsFunc(h.OIDC, func(f config.OIDCProvider) bool { return f.ID == p.ID }) {
+		return errors.New("that provider id is defined in the config file")
+	}
+	if p.ClientSecret == "" {
+		old, err := h.Auth.Users.OIDCProviders(ctx)
+		if err != nil {
+			return err
+		}
+		for _, o := range old {
+			if o.ID == p.ID {
+				p.ClientSecret = o.ClientSecret
+			}
+		}
+	}
+	if err := h.Auth.Users.SaveOIDCProvider(ctx, p); err != nil {
+		return err
+	}
+	h.reloadOIDC(ctx)
+	return nil
+}
+
+func (h *Handler) oidcDelete(r *http.Request) error {
+	if err := h.Auth.Users.DeleteOIDCProvider(r.Context(), r.PathValue("id")); err != nil {
+		return err
+	}
+	h.reloadOIDC(r.Context())
+	return nil
+}
+
+// scanned reads the folder count shown after a rescan; -1 when there is none.
+func scanned(r *http.Request) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("scanned"))
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+// quotaForm reads quota_gb: empty = unlimited (-1); 0 would mean "no space at all".
+func quotaForm(r *http.Request) (int64, error) {
+	q := r.FormValue("quota_gb")
+	if q == "" {
+		return -1, nil
+	}
+	g, err := strconv.ParseFloat(q, 64)
+	if err != nil || g < 0 {
+		return 0, errBadForm
+	}
+	return int64(g * 1e9), nil
+}
+
+// folderRow is a group folder plus one access line per existing group, for the edit form.
+type folderRow struct {
+	vfs.GroupFolder
+	QuotaGB string
+	Access  []folderAccess
+}
+
+type folderAccess struct {
+	ID         int64
+	Name       string
+	Has, Write bool
+}
+
+func folderRows(fs []vfs.GroupFolder, groups []users.Group) []folderRow {
+	out := make([]folderRow, 0, len(fs))
+	for _, f := range fs {
+		row := folderRow{GroupFolder: f}
+		if f.Quota >= 0 {
+			row.QuotaGB = strconv.FormatFloat(float64(f.Quota)/1e9, 'f', -1, 64)
+		}
+		for _, g := range groups {
+			a := folderAccess{ID: g.ID, Name: g.Name}
+			for _, fg := range f.Groups {
+				if fg.GroupID == g.ID {
+					a.Has, a.Write = true, fg.Write
+				}
+			}
+			row.Access = append(row.Access, a)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func (h *Handler) folderCreate(r *http.Request) error {
+	quota, err := quotaForm(r)
+	if err != nil {
+		return err
+	}
+	return h.FS.AddGroupFolder(r.Context(), strings.TrimSpace(r.FormValue("name")), quota)
+}
+
+func (h *Handler) folderUpdate(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	quota, err := quotaForm(r)
+	if err != nil {
+		return err
+	}
+	groups, err := h.Auth.Users.Groups(r.Context())
+	if err != nil {
+		return err
+	}
+	var access []vfs.FolderGroup
+	for _, g := range groups {
+		k := strconv.FormatInt(g.ID, 10)
+		if r.FormValue("g_"+k) != "" {
+			access = append(access, vfs.FolderGroup{GroupID: g.ID, Write: r.FormValue("w_"+k) != ""})
+		}
+	}
+	return h.FS.UpdateGroupFolder(r.Context(), id, strings.TrimSpace(r.FormValue("name")), quota, access)
+}
+
+func (h *Handler) folderDelete(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.FS.DeleteGroupFolder(r.Context(), id)
+}

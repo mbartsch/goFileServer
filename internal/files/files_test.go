@@ -1,0 +1,99 @@
+package files
+
+import (
+	"context"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ncclone/internal/db"
+)
+
+func TestMoveCopyRejectOverlappingTrees(t *testing.T) {
+	for _, method := range []string{"MOVE", "COPY"} {
+		for _, tc := range []struct{ name, src, dst string }{
+			{"file to parent", "docs/sub/note.txt", "docs/sub"},
+			{"file to ancestor", "docs/sub/note.txt", "docs"},
+			{"directory to parent", "docs/sub", "docs"},
+			{"same file", "docs/sub/note.txt", "docs/sub/note.txt"},
+			{"same directory", "docs/sub", "docs/sub"},
+			{"directory into itself", "docs", "docs/sub/new"},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				dir := t.TempDir()
+				d, err := db.Open("sqlite", filepath.Join(dir, "test.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { d.Close() })
+				if err := d.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				s, err := New(ctx, d, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(s.Close)
+				var sid int64
+				if err := d.InTx(ctx, func(tx *db.Tx) error {
+					var err error
+					sid, err = s.CreateHome(ctx, tx, "test")
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range []string{"docs", "docs/sub"} {
+					if _, err := s.Mkdir(ctx, sid, p); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, p := range []string{"docs/sub/note.txt", "docs/keep.txt"} {
+					if _, _, err := s.Put(ctx, sid, p, strings.NewReader(p), int64(len(p)), 0, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				src, err := s.Get(ctx, sid, tc.src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				root, err := s.Get(ctx, sid, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				op := s.Move
+				if method == "COPY" {
+					op = s.Copy
+				}
+				if _, _, err := op(ctx, src, tc.dst, true); !errors.Is(err, ErrInvalid) {
+					t.Errorf("overlapping %s: got %v, want %v", method, err, ErrInvalid)
+				}
+				be, err := s.Backend(ctx, sid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range []string{"docs/sub/note.txt", "docs/keep.txt"} {
+					f, err := be.Open(ctx, p)
+					if err != nil {
+						t.Fatalf("original file %s lost: %v", p, err)
+					}
+					b, err := io.ReadAll(f)
+					f.Close()
+					if err != nil || string(b) != p {
+						t.Fatalf("original file %s changed: %q, %v", p, b, err)
+					}
+				}
+				got, err := s.Get(ctx, sid, tc.src)
+				if err != nil || *got != *src {
+					t.Fatalf("source metadata changed: got %+v, %v; want %+v", got, err, src)
+				}
+				got, err = s.Get(ctx, sid, "")
+				if err != nil || *got != *root {
+					t.Fatalf("root metadata changed: got %+v, %v; want %+v", got, err, root)
+				}
+			})
+		}
+	}
+}

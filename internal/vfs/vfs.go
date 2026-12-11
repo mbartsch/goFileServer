@@ -1,0 +1,802 @@
+// Package vfs owns the user-visible filesystem and authorization shared by every transport.
+package vfs
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"ncclone/internal/files"
+	"ncclone/internal/users"
+)
+
+const (
+	Read = 1 << iota
+	Update
+	Create
+	Delete
+	SharePermission
+	All = Read | Update | Create | Delete | SharePermission
+)
+
+var (
+	ErrForbidden    = errors.New("permission denied")
+	ErrQuota        = errors.New("quota exceeded")
+	ErrConflict     = errors.New("filesystem namespace conflict")
+	ErrPrecondition = errors.New("precondition failed")
+)
+
+type Conditions struct{ IfMatch, IfNoneMatch string }
+
+type Node struct {
+	Entry       *files.Entry
+	ViewPath    string
+	Permissions int
+	OwnerID     int64
+	MountRoot   bool
+	ShareID     int64 // the incoming share this node is reached through (0 = home or mount)
+}
+
+type Service struct {
+	Files *files.Service
+	Users *users.Service
+	// TempDir holds the temporary copy of each upload body while it is checked; empty = the files data dir.
+	TempDir string
+	locks   lockTable
+	// refreshed: when the last Refresh reconcile of a folder began; guarded by refreshMu.
+	refreshMu sync.Mutex
+	refreshed map[int64]time.Time
+}
+
+func New(f *files.Service, u *users.Service) *Service {
+	s := &Service{Files: f, Users: u}
+	f.Lock = s.lockStorage
+	return s
+}
+
+func validPath(p string) bool {
+	if p == "" {
+		return true
+	}
+	if !fs.ValidPath(p) || strings.ContainsAny(p, "\\\x00") {
+		return false
+	}
+	for _, segment := range strings.Split(p, "/") {
+		if segment == ".ncc" || len(segment) > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+func hidden(p string) bool        { return p == ".ncc" || strings.HasPrefix(p, ".ncc/") }
+func beneath(p, root string) bool { return root == "" || p == root || strings.HasPrefix(p, root+"/") }
+func parent(p string) string {
+	if p == "" {
+		return ""
+	}
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		return p[:i]
+	}
+	return ""
+}
+
+func authenticated(u *users.User) bool { return u != nil && u.ID > 0 && !u.Disabled }
+
+func (s *Service) principal(ctx context.Context, u *users.User) (*users.User, error) {
+	if !authenticated(u) {
+		return nil, ErrForbidden
+	}
+	u, err := s.Users.ByID(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !authenticated(u) {
+		return nil, ErrForbidden
+	}
+	return u, nil
+}
+
+type root struct {
+	point, physical string
+	sid, owner      int64
+	permissions     int
+	entry           *files.Entry
+	key             string
+}
+
+// roots lists the mounts and incoming user/group shares grafted into u's tree, deepest first
+// so the most specific root wins in statWithRoots. Duplicate mount points keep the first row.
+func (s *Service) roots(ctx context.Context, u *users.User) ([]root, error) {
+	rows, err := s.Files.DB.Query(ctx, `
+		SELECT 'm' || MIN(m.id), m.mount_point, m.storage_id, '', 0, MAX(CASE WHEN m.read_only THEN 1 ELSE 15 END), 0
+		  FROM mounts m
+		 WHERE (m.user_id IS NULL AND m.group_id IS NULL) OR m.user_id = ?
+		    OR m.group_id IN (SELECT group_id FROM group_members WHERE user_id = ?)
+		 GROUP BY m.mount_point, m.storage_id
+		UNION ALL
+		SELECT 's' || sh.id, sh.target_name, f.storage_id, f.path, sh.owner_id, sh.permissions, f.id
+		  FROM shares sh JOIN filecache f ON f.id = sh.file_id
+		 WHERE sh.owner_id <> ? AND (sh.expires_at = 0 OR sh.expires_at > ?)
+		   AND EXISTS (SELECT 1 FROM users o WHERE o.id = sh.owner_id AND NOT o.disabled)
+		   AND (sh.recipient_user_id = ?
+		    OR sh.recipient_group_id IN (SELECT group_id FROM group_members WHERE user_id = ?))
+		 ORDER BY 1`, u.ID, u.ID, u.ID, time.Now().Unix(), u.ID, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	var out []root
+	seen := map[string]bool{}
+	for rows.Next() {
+		var r root
+		var fileID int64
+		if err := rows.Scan(&r.key, &r.point, &r.sid, &r.physical, &r.owner, &r.permissions, &fileID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.point = strings.Trim(r.point, "/")
+		if r.point == "" || !validPath(r.point) || hidden(r.point) {
+			continue
+		}
+		// An incoming share must never hide the recipient's own file or another root: rename it "name (2)", "name (3)"...
+		base := r.point
+		for i := 2; seen[r.point] || s.ownEntryExists(ctx, u, r.point); i++ {
+			r.point = base + " (" + strconv.Itoa(i) + ")"
+		}
+		seen[r.point] = true
+		out = append(out, r)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	kept := out[:0]
+	for _, r := range out {
+		e, err := s.Files.Get(ctx, r.sid, r.physical)
+		if errors.Is(err, files.ErrNotExist) {
+			continue // shared file vanished from disk; the share stays until its owner removes it
+		}
+		if err != nil {
+			return nil, err
+		}
+		r.entry = e
+		kept = append(kept, r)
+	}
+	sort.SliceStable(kept, func(i, j int) bool { return strings.Count(kept[i].point, "/") > strings.Count(kept[j].point, "/") })
+	return kept, nil
+}
+
+// ownEntryExists reports whether the user's home already has an entry at top-level name.
+func (s *Service) ownEntryExists(ctx context.Context, u *users.User, name string) bool {
+	_, err := s.Files.Get(ctx, u.HomeStorageID, name)
+	return err == nil
+}
+
+func (s *Service) storageOwner(ctx context.Context, sid int64) (int64, error) {
+	var id int64
+	err := s.Files.DB.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM users WHERE home_storage_id = ?`, sid).Scan(&id)
+	return id, err
+}
+
+func (s *Service) statWithRoots(ctx context.Context, u *users.User, p string, roots []root) (*Node, error) {
+	if !validPath(p) {
+		return nil, files.ErrInvalid
+	}
+	sid, physical, owner, permissions := u.HomeStorageID, p, u.ID, All
+	mountRoot, shareID := false, int64(0)
+	for _, r := range roots {
+		if beneath(p, r.point) {
+			sid, owner, permissions = r.sid, r.owner, r.permissions
+			rel := strings.TrimPrefix(strings.TrimPrefix(p, r.point), "/")
+			physical = r.physical
+			if rel != "" {
+				physical = path.Join(physical, rel)
+			}
+			mountRoot = p == r.point
+			if id, ok := strings.CutPrefix(r.key, "s"); ok {
+				shareID, _ = strconv.ParseInt(id, 10, 64)
+			}
+			break
+		}
+	}
+	if hidden(physical) || permissions&Read == 0 {
+		return nil, files.ErrNotExist
+	}
+	e, err := s.Files.Get(ctx, sid, physical)
+	if err != nil {
+		return nil, err
+	}
+	copy := *e
+	if p != "" {
+		copy.Name = path.Base(p)
+	}
+	if copy.IsDir {
+		h := sha256.New()
+		io.WriteString(h, copy.ETag)
+		for _, r := range roots {
+			if r.point != p && beneath(r.point, p) {
+				io.WriteString(h, "\x00"+r.point+"\x00"+r.key+"\x00"+r.entry.ETag+"\x00"+strconv.Itoa(r.permissions))
+			}
+		}
+		copy.ETag = hex.EncodeToString(h.Sum(nil))[:32]
+	}
+	return &Node{Entry: &copy, ViewPath: p, Permissions: permissions, OwnerID: owner, MountRoot: mountRoot, ShareID: shareID}, nil
+}
+
+func (s *Service) stat(ctx context.Context, u *users.User, p string) (*Node, error) {
+	roots, err := s.roots(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	return s.statWithRoots(ctx, u, p, roots)
+}
+
+func (s *Service) Stat(ctx context.Context, u *users.User, p string) (*Node, error) {
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	return s.stat(ctx, u, p)
+}
+
+func (s *Service) children(ctx context.Context, u *users.User, p string) (*Node, []*Node, error) {
+	roots, err := s.roots(ctx, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	n, err := s.statWithRoots(ctx, u, p, roots)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !n.Entry.IsDir {
+		return nil, nil, files.ErrNotDir
+	}
+	entries, err := s.Files.Children(ctx, n.Entry)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make([]*Node, 0, len(entries))
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		vp := path.Join(p, entry.Name)
+		child, err := s.statWithRoots(ctx, u, vp, roots)
+		if err != nil {
+			return nil, nil, err
+		}
+		seen[vp] = true
+		out = append(out, child)
+	}
+	for _, r := range roots {
+		if parent(r.point) == p && !seen[r.point] {
+			child, err := s.statWithRoots(ctx, u, r.point, roots)
+			if err != nil {
+				return nil, nil, err
+			}
+			out = append(out, child)
+			seen[r.point] = true
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Entry.Name < out[j].Entry.Name })
+	// Reconciliation changed metadata; return the refreshed parent and root ETags.
+	n, err = s.stat(ctx, u, p)
+	return n, out, err
+}
+
+func (s *Service) Children(ctx context.Context, u *users.User, p string) (*Node, []*Node, error) {
+	unlock, lerr := s.lockPaths(ctx, u, p)
+	if lerr != nil {
+		return nil, nil, lerr
+	}
+	defer unlock()
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.children(ctx, u, p)
+}
+
+// Refresh reconciles one folder with its backend (not its children's view state) and returns it with fresh ETags.
+// It is the cheap path for a Depth-0 PROPFIND on the root, which clients poll.
+func (s *Service) Refresh(ctx context.Context, u *users.User, p string) (*Node, error) {
+	arrived := time.Now()
+	unlock, lerr := s.lockPaths(ctx, u, p)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer unlock()
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	n, err := s.stat(ctx, u, p)
+	if err != nil || !n.Entry.IsDir {
+		return n, err
+	}
+	// A poll that queued behind another one on this folder reuses its reconcile: that one began after this call arrived.
+	s.refreshMu.Lock()
+	done := s.refreshed[n.Entry.ID]
+	s.refreshMu.Unlock()
+	if done.Before(arrived) {
+		began := time.Now()
+		if err := s.Files.Reconcile(ctx, n.Entry); err != nil {
+			return nil, err
+		}
+		s.refreshMu.Lock()
+		if s.refreshed == nil {
+			s.refreshed = map[int64]time.Time{}
+		}
+		s.refreshed[n.Entry.ID] = began
+		s.refreshMu.Unlock()
+	}
+	return s.stat(ctx, u, p)
+}
+
+func matches(header, etag string, exists bool) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "*" {
+			return exists
+		}
+		if exists && part == `"`+etag+`"` {
+			return true
+		}
+	}
+	return false
+}
+
+func checkConditions(c Conditions, n *Node) error {
+	etag := ""
+	if n != nil {
+		etag = n.Entry.ETag
+	}
+	if c.IfMatch != "" && !matches(c.IfMatch, etag, n != nil) {
+		return ErrPrecondition
+	}
+	if c.IfNoneMatch != "" && matches(c.IfNoneMatch, etag, n != nil) {
+		return ErrPrecondition
+	}
+	return nil
+}
+
+func (s *Service) destination(ctx context.Context, u *users.User, p string) (*Node, *Node, error) {
+	if p == "" || !validPath(p) {
+		return nil, nil, files.ErrInvalid
+	}
+	par, err := s.stat(ctx, u, parent(p))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !par.Entry.IsDir {
+		return nil, nil, files.ErrNotDir
+	}
+	old, err := s.stat(ctx, u, p)
+	if err != nil && !errors.Is(err, files.ErrNotExist) {
+		return nil, nil, err
+	}
+	if old != nil && old.MountRoot {
+		return nil, nil, ErrForbidden
+	}
+	return par, old, nil
+}
+
+func physicalChild(par *Node, p string) string { return path.Join(par.Entry.Path, path.Base(p)) }
+
+func (s *Service) remaining(ctx context.Context, sid, previous int64) (int64, error) {
+	owner, err := s.storageOwner(ctx, sid)
+	if err != nil {
+		return -1, err
+	}
+	if owner == 0 { // not a home: external mounts have no quota, a group folder has its own
+		var q int64
+		if err := s.Files.DB.QueryRow(ctx, `SELECT quota FROM group_folders WHERE storage_id = ?`, sid).Scan(&q); err != nil || q < 0 {
+			return -1, nil
+		}
+		root, err := s.Files.Get(ctx, sid, "")
+		if err != nil {
+			return 0, err
+		}
+		return q - root.Size + previous, nil
+	}
+	u, err := s.Users.ByID(ctx, owner)
+	if err != nil || u.Quota < 0 {
+		return -1, err
+	}
+	root, err := s.Files.Get(ctx, sid, "")
+	if err != nil {
+		return 0, err
+	}
+	return u.Quota - root.Size + previous, nil
+}
+
+type quotaReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (r *quotaReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		var b [1]byte
+		n, err := r.reader.Read(b[:])
+		if n != 0 {
+			return 0, ErrQuota
+		}
+		return 0, err
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= int64(n)
+	return n, err
+}
+
+func (s *Service) put(ctx context.Context, u *users.User, p string, body io.Reader, size, mtime int64, checksum string, cond Conditions) (*Node, bool, error) {
+	par, old, err := s.destination(ctx, u, p)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := checkConditions(cond, old); err != nil {
+		return nil, false, err
+	}
+	previous := int64(0)
+	permission := Create
+	if old != nil {
+		if old.Entry.IsDir {
+			return nil, false, files.ErrIsDir
+		}
+		permission = Update
+		previous = old.Entry.Size
+	}
+	if par.Permissions&permission == 0 || (old != nil && old.Permissions&Update == 0) {
+		return nil, false, ErrForbidden
+	}
+	remaining, err := s.remaining(ctx, par.Entry.StorageID, previous)
+	if err != nil {
+		return nil, false, err
+	}
+	if remaining >= 0 {
+		if size > remaining {
+			return nil, false, ErrQuota
+		}
+		body = &quotaReader{reader: body, remaining: remaining}
+	} else if remaining != -1 {
+		return nil, false, ErrQuota
+	}
+	_, created, err := s.Files.Put(ctx, par.Entry.StorageID, physicalChild(par, p), body, size, mtime, checksum)
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := s.stat(ctx, u, p)
+	return n, created, err
+}
+
+// spoolLimit returns how many bytes the caller may write to p (-1 = unlimited), or why the write is refused.
+func (s *Service) spoolLimit(ctx context.Context, u *users.User, p string, size int64) (int64, error) {
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return 0, err
+	}
+	par, old, err := s.destination(ctx, u, p)
+	if err != nil {
+		return 0, err
+	}
+	previous, permission := int64(0), Create
+	if old != nil {
+		if old.Entry.IsDir {
+			return 0, files.ErrIsDir
+		}
+		permission, previous = Update, old.Entry.Size
+	}
+	if par.Permissions&permission == 0 || (old != nil && old.Permissions&Update == 0) {
+		return 0, ErrForbidden
+	}
+	remaining, err := s.remaining(ctx, par.Entry.StorageID, previous)
+	if err != nil {
+		return 0, err
+	}
+	if remaining >= 0 && size > remaining {
+		return 0, ErrQuota
+	}
+	if remaining < -1 {
+		return 0, ErrQuota
+	}
+	return remaining, nil
+}
+
+// Put spools the body to a temp file BEFORE taking the service lock: a slow client must not block every other write.
+func (s *Service) Put(ctx context.Context, u *users.User, p string, r io.Reader, size, mtime int64, checksum string, cond Conditions) (*Node, bool, error) {
+	// Permission and quota are checked BEFORE spooling so a forbidden or over-quota client cannot fill the disk.
+	limit, err := s.spoolLimit(ctx, u, p, size)
+	if err != nil {
+		return nil, false, err
+	}
+	tmpDir := cmp.Or(s.TempDir, s.Files.DataDir)
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		return nil, false, err
+	}
+	tmp, err := os.CreateTemp(tmpDir, "put-*")
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { tmp.Close(); os.Remove(tmp.Name()) }()
+	src := r
+	if limit >= 0 {
+		src = io.LimitReader(r, limit+1) // one byte over the limit proves the client exceeds it
+	}
+	var dst io.Writer = tmp
+	sum, want := newChecksum(checksum)
+	if sum != nil {
+		dst = io.MultiWriter(tmp, sum)
+	}
+	n, err := io.Copy(dst, src)
+	if err != nil {
+		return nil, false, err
+	}
+	if limit >= 0 && n > limit {
+		return nil, false, ErrQuota
+	}
+	if size >= 0 && n != size {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	if err := checkSum(sum, want); err != nil {
+		return nil, false, err
+	}
+	if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+		return nil, false, err
+	}
+	r, size = tmp, n
+	unlock, lerr := s.lockPaths(ctx, u, p)
+	if lerr != nil {
+		return nil, false, lerr
+	}
+	defer unlock()
+	u, err = s.principal(ctx, u)
+	if err != nil {
+		return nil, false, err
+	}
+	node, created, err := s.put(ctx, u, p, r, size, mtime, checksum, cond)
+	if err == nil {
+		kind := "changed"
+		if created {
+			kind = "created"
+		}
+		s.note(ctx, u, kind, p, node)
+	}
+	return node, created, err
+}
+
+func (s *Service) Mkdir(ctx context.Context, u *users.User, p string) (*Node, error) {
+	unlock, lerr := s.lockPaths(ctx, u, p)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer unlock()
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	par, old, err := s.destination(ctx, u, p)
+	if err != nil {
+		return nil, err
+	}
+	if old != nil {
+		return nil, files.ErrExist
+	}
+	if par.Permissions&Create == 0 {
+		return nil, ErrForbidden
+	}
+	if _, err := s.Files.Mkdir(ctx, par.Entry.StorageID, physicalChild(par, p)); err != nil {
+		return nil, err
+	}
+	n, err := s.stat(ctx, u, p)
+	if err == nil {
+		s.note(ctx, u, "created", p, n)
+	}
+	return n, err
+}
+
+func (s *Service) hasRoots(ctx context.Context, u *users.User, p string) (bool, error) {
+	roots, err := s.roots(ctx, u)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range roots {
+		if beneath(r.point, p) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) Delete(ctx context.Context, u *users.User, p string, cond Conditions) error {
+	unlock, lerr := s.lockPaths(ctx, u, p)
+	if lerr != nil {
+		return lerr
+	}
+	defer unlock()
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return err
+	}
+	n, err := s.stat(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	if err = checkConditions(cond, n); err != nil {
+		return err
+	}
+	contains, err := s.hasRoots(ctx, u, p)
+	if err != nil {
+		return err
+	}
+	if p == "" || contains || n.MountRoot || n.Permissions&Delete == 0 {
+		return ErrForbidden
+	}
+	if _, err = s.Files.Trash(ctx, n.Entry, u.ID, p); err == nil {
+		s.note(ctx, u, "deleted", p, n)
+	}
+	return err
+}
+
+func (s *Service) transfer(ctx context.Context, u *users.User, src, dst string, overwrite, move bool, cond Conditions) (*Node, bool, error) {
+	n, err := s.stat(ctx, u, src)
+	if err != nil {
+		return nil, false, err
+	}
+	if err = checkConditions(cond, n); err != nil {
+		return nil, false, err
+	}
+	contains, err := s.hasRoots(ctx, u, src)
+	if err != nil {
+		return nil, false, err
+	}
+	if src == "" || contains || n.MountRoot || n.Permissions&Read == 0 {
+		return nil, false, ErrForbidden
+	}
+	if move && n.Permissions&Delete == 0 {
+		return nil, false, ErrForbidden
+	}
+	par, old, err := s.destination(ctx, u, dst)
+	if err != nil {
+		return nil, false, err
+	}
+	if par.Permissions&Create == 0 {
+		return nil, false, ErrForbidden
+	}
+	previous := int64(0)
+	if old != nil {
+		if !overwrite {
+			return nil, false, ErrPrecondition
+		}
+		if old.Permissions&Delete == 0 {
+			return nil, false, ErrForbidden
+		}
+		previous = old.Entry.Size
+	}
+	if !(move && n.Entry.StorageID == par.Entry.StorageID) {
+		available, err := s.remaining(ctx, par.Entry.StorageID, previous)
+		if err != nil {
+			return nil, false, err
+		}
+		if available != -1 && n.Entry.Size > available {
+			return nil, false, ErrQuota
+		}
+	}
+	var created bool
+	if move {
+		_, created, err = s.Files.MoveTo(ctx, n.Entry, par.Entry.StorageID, physicalChild(par, dst), overwrite)
+	} else {
+		_, created, err = s.Files.CopyTo(ctx, n.Entry, par.Entry.StorageID, physicalChild(par, dst), overwrite)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	got, err := s.stat(ctx, u, dst)
+	return got, created, err
+}
+
+func (s *Service) Move(ctx context.Context, u *users.User, src, dst string, overwrite bool, cond Conditions) (*Node, bool, error) {
+	unlock, lerr := s.lockPaths(ctx, u, src, dst)
+	if lerr != nil {
+		return nil, false, lerr
+	}
+	defer unlock()
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return nil, false, err
+	}
+	n, created, err := s.transfer(ctx, u, src, dst, overwrite, true, cond)
+	if err == nil {
+		s.note(ctx, u, "moved", dst, n)
+	}
+	return n, created, err
+}
+func (s *Service) Copy(ctx context.Context, u *users.User, src, dst string, overwrite bool, cond Conditions) (*Node, bool, error) {
+	unlock, lerr := s.lockPaths(ctx, u, src, dst)
+	if lerr != nil {
+		return nil, false, lerr
+	}
+	defer unlock()
+	u, err := s.principal(ctx, u)
+	if err != nil {
+		return nil, false, err
+	}
+	n, created, err := s.transfer(ctx, u, src, dst, overwrite, false, cond)
+	if err == nil {
+		s.note(ctx, u, "copied", dst, n)
+	}
+	return n, created, err
+}
+
+func (s *Service) Scan(ctx context.Context) error {
+	rows, err := s.Files.DB.Query(ctx, `SELECT id FROM storages ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	var scan func(*files.Entry) error
+	scan = func(e *files.Entry) error {
+		if !e.IsDir {
+			return nil
+		}
+		kids, err := s.Files.Children(ctx, e)
+		if err != nil {
+			return err
+		}
+		for _, k := range kids {
+			if err = scan(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, sid := range ids {
+		if err := func() error {
+			unlock, err := s.lock(ctx, sid) // one storage at a time: a hung one must not hold the others
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			e, err := s.Files.Get(ctx, sid, "")
+			if err != nil {
+				return err
+			}
+			return scan(e)
+		}(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration) error {
+	if _, err := s.Files.DB.Exec(ctx, `DELETE FROM activity WHERE created_at < ?`, time.Now().Add(-activityKeepDays*24*time.Hour).Unix()); err != nil {
+		return err
+	}
+	return s.Files.Prune(ctx, versionAge, trashAge)
+}

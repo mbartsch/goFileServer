@@ -1,0 +1,609 @@
+// Package files owns file identity: the filecache table (file IDs, ETags, recursive sizes)
+// kept in sync with the storage backends that hold the bytes.
+package files
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"ncclone/internal/db"
+	"ncclone/internal/storage"
+)
+
+var (
+	ErrNotExist = fs.ErrNotExist
+	ErrExist    = fs.ErrExist
+	ErrNotDir   = errors.New("not a directory")
+	ErrIsDir    = errors.New("is a directory")
+	ErrInvalid  = errors.New("invalid operation") // e.g. move into own subtree, delete root
+)
+
+type Entry struct {
+	ID, StorageID, ParentID int64 // ParentID 0 for the storage root
+	Path, Name              string
+	IsDir                   bool
+	Size, MTime             int64 // Size is recursive for folders
+	StorageMTime            int64 // backend mtime last seen, for external change detection
+	ETag, Checksum          string
+}
+
+type Service struct {
+	DB         *db.DB
+	DataDir    string
+	InstanceID string
+
+	// Lock, when set, holds one storage's lock; Prune calls it around each removal. Set by vfs.New.
+	Lock func(ctx context.Context, sid int64) (unlock func(), err error)
+
+	mu       sync.Mutex
+	backends map[int64]storage.Backend
+}
+
+func New(ctx context.Context, d *db.DB, dataDir string) (*Service, error) {
+	id, err := d.Meta(ctx, "instance_id", func() string { return "oc" + randHex(5) })
+	if err != nil {
+		return nil, err
+	}
+	return &Service{DB: d, DataDir: dataDir, InstanceID: id, backends: map[int64]storage.Backend{}}, nil
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func newETag() string { return randHex(8) }
+
+// Close releases all open backends.
+func (s *Service) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, b := range s.backends {
+		b.Close()
+		delete(s.backends, id)
+	}
+}
+
+// InvalidateBackend releases a storage after its configuration changes.
+func (s *Service) InvalidateBackend(sid int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.backends[sid]; ok {
+		delete(s.backends, sid)
+		return b.Close()
+	}
+	return nil
+}
+
+// OCID is the oc:id / OC-FileId form: zero-padded file id + instance id.
+func (s *Service) OCID(id int64) string { return fmt.Sprintf("%08d%s", id, s.InstanceID) }
+
+func (s *Service) Backend(ctx context.Context, sid int64) (storage.Backend, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.backends[sid]; ok {
+		return b, nil
+	}
+	var kind, cfg string
+	if err := s.DB.QueryRow(ctx, `SELECT kind, config FROM storages WHERE id = ?`, sid).Scan(&kind, &cfg); err != nil {
+		return nil, fmt.Errorf("storage %d: %w", sid, err)
+	}
+	b, err := storage.Open(kind, cfg, s.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("storage %d: %w", sid, err)
+	}
+	s.backends[sid] = b
+	return b, nil
+}
+
+// CreateHome creates a local home storage for a new user, inside the caller's transaction.
+func (s *Service) CreateHome(ctx context.Context, tx *db.Tx, username string) (int64, error) {
+	return s.CreateLocal(ctx, tx, "home/"+username)
+}
+
+// CreateLocal creates a local storage in the data dir (root is relative to it), inside the caller's transaction.
+func (s *Service) CreateLocal(ctx context.Context, tx *db.Tx, root string) (int64, error) {
+	cfg, _ := json.Marshal(map[string]string{"root": root})
+	var sid int64
+	if err := tx.QueryRow(ctx, `INSERT INTO storages (kind, config) VALUES ('local', ?) RETURNING id`, string(cfg)).Scan(&sid); err != nil {
+		return 0, err
+	}
+	b, err := storage.Open("local", string(cfg), s.DataDir) // creates the directory
+	if err != nil {
+		return 0, err
+	}
+	b.Close()
+	now := time.Now().Unix()
+	_, err = tx.Exec(ctx, `INSERT INTO filecache (storage_id, path, parent_id, name, is_dir, size, mtime, storage_mtime, etag)
+		VALUES (?, '', NULL, '', TRUE, 0, ?, 0, ?)`, sid, now, newETag())
+	return sid, err
+}
+
+const cols = `id, storage_id, COALESCE(parent_id, 0), path, name, is_dir, size, mtime, storage_mtime, etag, checksum`
+
+type scanner interface{ Scan(...any) error }
+
+func scanEntry(r scanner) (*Entry, error) {
+	e := &Entry{}
+	err := r.Scan(&e.ID, &e.StorageID, &e.ParentID, &e.Path, &e.Name, &e.IsDir, &e.Size, &e.MTime, &e.StorageMTime, &e.ETag, &e.Checksum)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotExist
+	}
+	return e, err
+}
+
+type querier interface {
+	QueryRow(ctx context.Context, q string, args ...any) *sql.Row
+}
+
+func row(ctx context.Context, q querier, sid int64, p string) (*Entry, error) {
+	return scanEntry(q.QueryRow(ctx, `SELECT `+cols+` FROM filecache WHERE storage_id = ? AND path = ?`, sid, p))
+}
+
+func (s *Service) ByID(ctx context.Context, id int64) (*Entry, error) {
+	return scanEntry(s.DB.QueryRow(ctx, `SELECT `+cols+` FROM filecache WHERE id = ?`, id))
+}
+
+// internal reports whether p is inside the storage's reserved folder.
+func internal(p string) bool {
+	return p == storage.Internal || strings.HasPrefix(p, storage.Internal+"/")
+}
+
+func parentOf(p string) string {
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		return p[:i]
+	}
+	return ""
+}
+
+// subtree returns the [lo, hi) range of descendant paths of p ('0' is the byte after '/').
+func subtree(p string) (string, string) {
+	if p == "" {
+		return "", "\U0010FFFF"
+	}
+	return p + "/", p + "0"
+}
+
+// bump gives dir and all its ancestors a new ETag and adds delta to their sizes.
+func bump(ctx context.Context, tx *db.Tx, sid int64, dir string, delta int64) error {
+	paths := []any{dir}
+	for p := dir; p != ""; {
+		p = parentOf(p)
+		paths = append(paths, p)
+	}
+	args := append([]any{newETag(), delta, sid}, paths...)
+	_, err := tx.Exec(ctx, `UPDATE filecache SET etag = ?, size = size + ? WHERE storage_id = ? AND path IN (?`+
+		strings.Repeat(", ?", len(paths)-1)+`)`, args...)
+	return err
+}
+
+func deleteTree(ctx context.Context, tx *db.Tx, sid int64, p string) error {
+	lo, hi := subtree(p)
+	_, err := tx.Exec(ctx, `DELETE FROM filecache WHERE storage_id = ? AND (path = ? OR (path >= ? AND path < ?))`, sid, p, lo, hi)
+	return err
+}
+
+// tree is a backend subtree read ahead of a transaction, so no I/O happens while holding the lock.
+type tree struct {
+	info storage.Info
+	kids []tree
+	size int64
+}
+
+func walk(ctx context.Context, be storage.Backend, p string, info storage.Info) (tree, error) {
+	t := tree{info: info, size: info.Size}
+	if !info.IsDir {
+		return t, nil
+	}
+	t.size = 0
+	list, err := be.List(ctx, p)
+	if err != nil {
+		return t, err
+	}
+	for _, i := range list {
+		k, err := walk(ctx, be, path.Join(p, i.Name), i)
+		if err != nil {
+			return t, err
+		}
+		t.kids = append(t.kids, k)
+		t.size += k.size
+	}
+	return t, nil
+}
+
+func insertTree(ctx context.Context, tx *db.Tx, sid, parentID int64, p string, t tree) error {
+	mt := t.info.MTime.Unix()
+	var id int64
+	err := tx.QueryRow(ctx, `INSERT INTO filecache (storage_id, path, parent_id, name, is_dir, size, mtime, storage_mtime, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		sid, p, parentID, path.Base(p), t.info.IsDir, t.size, mt, mt, newETag()).Scan(&id)
+	if err != nil {
+		return err
+	}
+	for _, k := range t.kids {
+		if err := insertTree(ctx, tx, sid, id, path.Join(p, k.info.Name), k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Get returns the entry at p, discovering it from the backend if the cache doesn't know it yet.
+func (s *Service) Get(ctx context.Context, sid int64, p string) (*Entry, error) {
+	if internal(p) {
+		return nil, ErrNotExist
+	}
+	e, err := row(ctx, s.DB, sid, p)
+	if err != ErrNotExist {
+		return e, err
+	}
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	info, err := be.Stat(ctx, p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p == "" { // root of a storage never seen before
+		err = s.DB.InTx(ctx, func(tx *db.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO filecache (storage_id, path, parent_id, name, is_dir, size, mtime, storage_mtime, etag)
+				VALUES (?, '', NULL, '', TRUE, 0, ?, 0, ?) ON CONFLICT DO NOTHING`, sid, info.MTime.Unix(), newETag())
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return row(ctx, s.DB, sid, p)
+	}
+	parent, err := s.Get(ctx, sid, parentOf(p))
+	if err != nil {
+		return nil, err
+	}
+	t, err := walk(ctx, be, p, info)
+	if err != nil {
+		return nil, err
+	}
+	err = s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if err := tx.Lock(ctx, sid); err != nil {
+			return err
+		}
+		if _, err := row(ctx, tx, sid, p); err == nil {
+			return nil // someone else inserted it meanwhile
+		}
+		if err := insertTree(ctx, tx, sid, parent.ID, p, t); err != nil {
+			return err
+		}
+		return bump(ctx, tx, sid, parent.Path, t.size)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return row(ctx, s.DB, sid, p)
+}
+
+// Children lists a folder after reconciling the cache with the backend.
+func (s *Service) Children(ctx context.Context, dir *Entry) ([]*Entry, error) {
+	if err := s.reconcile(ctx, dir); err != nil {
+		return nil, err
+	}
+	rows, err := s.DB.Query(ctx, `SELECT `+cols+` FROM filecache WHERE parent_id = ? ORDER BY name`, dir.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Rescan reconciles every folder of a storage with its backend, so files added, changed or removed
+// behind our back show up everywhere now instead of when each folder is next opened. It returns the folders read.
+func (s *Service) Rescan(ctx context.Context, sid int64) (int, error) {
+	root, err := s.Get(ctx, sid, "")
+	if err != nil {
+		return 0, err
+	}
+	n, queue := 0, []*Entry{root}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		dir := queue[0]
+		queue = queue[1:]
+		kids, err := s.Children(ctx, dir)
+		if err != nil {
+			return n, err
+		}
+		n++
+		for _, k := range kids {
+			if k.IsDir {
+				queue = append(queue, k)
+			}
+		}
+	}
+	return n, nil
+}
+
+// Reconcile syncs one folder's cache with its backend without listing the children back.
+func (s *Service) Reconcile(ctx context.Context, dir *Entry) error { return s.reconcile(ctx, dir) }
+
+// reconcile applies changes made to the backend behind our back (files dropped in, edited or removed).
+func (s *Service) reconcile(ctx context.Context, dir *Entry) error {
+	be, err := s.Backend(ctx, dir.StorageID)
+	if err != nil {
+		return err
+	}
+	list, err := be.List(ctx, dir.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		list = nil // folder vanished: every child is gone; the folder itself is fixed by its parent's listing
+	} else if err != nil {
+		return err
+	}
+	cached := map[string]*Entry{}
+	rows, err := s.DB.Query(ctx, `SELECT `+cols+` FROM filecache WHERE parent_id = ?`, dir.ID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		cached[e.Name] = e
+	}
+	rows.Close()
+
+	var added []tree
+	var changed []storage.Info
+	seen := map[string]bool{}
+	for _, i := range list {
+		seen[i.Name] = true
+		c := cached[i.Name]
+		switch {
+		case c == nil || c.IsDir != i.IsDir:
+			t, err := walk(ctx, be, path.Join(dir.Path, i.Name), i)
+			if err != nil {
+				return err
+			}
+			added = append(added, t)
+		case !i.IsDir && (c.Size != i.Size || c.StorageMTime != i.MTime.Unix()):
+			changed = append(changed, i)
+		}
+	}
+	var gone []string
+	for name, c := range cached {
+		if !seen[name] || (c.IsDir != isDirIn(list, name)) {
+			gone = append(gone, name)
+		}
+	}
+	if len(added) == 0 && len(changed) == 0 && len(gone) == 0 {
+		return nil
+	}
+	return s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if err := tx.Lock(ctx, dir.StorageID); err != nil {
+			return err
+		}
+		var delta int64
+		for _, name := range gone {
+			p := path.Join(dir.Path, name)
+			if c, err := row(ctx, tx, dir.StorageID, p); err == nil {
+				delta -= c.Size
+				if err := deleteTree(ctx, tx, dir.StorageID, p); err != nil {
+					return err
+				}
+			}
+		}
+		for _, i := range changed {
+			p := path.Join(dir.Path, i.Name)
+			c, err := row(ctx, tx, dir.StorageID, p)
+			if err != nil {
+				continue
+			}
+			mt := i.MTime.Unix()
+			if _, err := tx.Exec(ctx, `UPDATE filecache SET size = ?, mtime = ?, storage_mtime = ?, etag = ?, checksum = '' WHERE id = ?`,
+				i.Size, mt, mt, newETag(), c.ID); err != nil {
+				return err
+			}
+			delta += i.Size - c.Size
+		}
+		for _, t := range added {
+			p := path.Join(dir.Path, t.info.Name)
+			if _, err := row(ctx, tx, dir.StorageID, p); err == nil {
+				continue
+			}
+			if err := insertTree(ctx, tx, dir.StorageID, dir.ID, p, t); err != nil {
+				return err
+			}
+			delta += t.size
+		}
+		return bump(ctx, tx, dir.StorageID, dir.Path, delta)
+	})
+}
+
+func isDirIn(list []storage.Info, name string) bool {
+	for _, i := range list {
+		if i.Name == name {
+			return i.IsDir
+		}
+	}
+	return false
+}
+
+func (s *Service) parentDir(ctx context.Context, sid int64, p string) (*Entry, error) {
+	if p == "" || internal(p) {
+		return nil, ErrInvalid
+	}
+	parent, err := s.Get(ctx, sid, parentOf(p))
+	if err != nil {
+		return nil, err
+	}
+	if !parent.IsDir {
+		return nil, ErrNotDir
+	}
+	return parent, nil
+}
+
+// Put writes a file. mtime 0 means now. Returns the entry and whether it was newly created.
+func (s *Service) Put(ctx context.Context, sid int64, p string, r io.Reader, size, mtime int64, checksum string) (*Entry, bool, error) {
+	parent, err := s.parentDir(ctx, sid, p)
+	if err != nil {
+		return nil, false, err
+	}
+	old, err := s.Get(ctx, sid, p)
+	if err != nil && !errors.Is(err, ErrNotExist) {
+		return nil, false, err
+	}
+	if err == nil && old.IsDir {
+		return nil, false, ErrIsDir
+	}
+	if mtime == 0 {
+		mtime = time.Now().Unix()
+	}
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		return nil, false, err
+	}
+	var version *Version
+	if old != nil {
+		version, err = s.saveVersion(ctx, old)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	info, err := be.Write(ctx, p, r, size, time.Unix(mtime, 0))
+	if err != nil {
+		if version != nil {
+			s.removeVersion(context.WithoutCancel(ctx), *version)
+		}
+		return nil, false, err
+	}
+	created := false
+	err = s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if err := tx.Lock(ctx, sid); err != nil {
+			return err
+		}
+		old, err := row(ctx, tx, sid, p)
+		var delta int64
+		switch {
+		case err == ErrNotExist:
+			created = true
+			delta = info.Size
+			_, err = tx.Exec(ctx, `INSERT INTO filecache (storage_id, path, parent_id, name, is_dir, size, mtime, storage_mtime, etag, checksum)
+				VALUES (?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?)`,
+				sid, p, parent.ID, path.Base(p), info.Size, mtime, info.MTime.Unix(), newETag(), checksum)
+		case err == nil:
+			delta = info.Size - old.Size
+			_, err = tx.Exec(ctx, `UPDATE filecache SET size = ?, mtime = ?, storage_mtime = ?, etag = ?, checksum = ? WHERE id = ?`,
+				info.Size, mtime, info.MTime.Unix(), newETag(), checksum, old.ID)
+		}
+		if err != nil {
+			return err
+		}
+		return bump(ctx, tx, sid, parent.Path, delta)
+	})
+	if err != nil {
+		if version != nil {
+			// The previous bytes remain recoverable even if restoring them also fails.
+			if rollbackErr := be.Copy(context.WithoutCancel(ctx), version.BlobPath, p); rollbackErr != nil {
+				return nil, false, errors.Join(err, fmt.Errorf("restore previous file: %w", rollbackErr))
+			}
+		}
+		return nil, false, err
+	}
+	e, err := row(ctx, s.DB, sid, p)
+	return e, created, err
+}
+
+func (s *Service) Mkdir(ctx context.Context, sid int64, p string) (*Entry, error) {
+	parent, err := s.parentDir(ctx, sid, p)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.Get(ctx, sid, p); err == nil {
+		return nil, ErrExist
+	}
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	if err := be.Mkdir(ctx, p); err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	err = s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if err := tx.Lock(ctx, sid); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO filecache (storage_id, path, parent_id, name, is_dir, size, mtime, storage_mtime, etag)
+			VALUES (?, ?, ?, ?, TRUE, 0, ?, ?, ?) ON CONFLICT DO NOTHING`, sid, p, parent.ID, path.Base(p), now, now, newETag()); err != nil {
+			return err
+		}
+		return bump(ctx, tx, sid, parent.Path, 0)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return row(ctx, s.DB, sid, p)
+}
+
+func (s *Service) Delete(ctx context.Context, e *Entry) error {
+	if e.Path == "" {
+		return ErrInvalid
+	}
+	be, err := s.Backend(ctx, e.StorageID)
+	if err != nil {
+		return err
+	}
+	if err := be.Remove(ctx, e.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return s.DB.InTx(ctx, func(tx *db.Tx) error {
+		if err := tx.Lock(ctx, e.StorageID); err != nil {
+			return err
+		}
+		cur, err := row(ctx, tx, e.StorageID, e.Path)
+		if err == ErrNotExist {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := deleteTree(ctx, tx, e.StorageID, e.Path); err != nil {
+			return err
+		}
+		return bump(ctx, tx, e.StorageID, parentOf(e.Path), -cur.Size)
+	})
+}
+
+// Move renames within one storage, keeping file IDs (the client detects moves by file ID).
+func (s *Service) Move(ctx context.Context, src *Entry, dst string, overwrite bool) (*Entry, bool, error) {
+	return s.MoveTo(ctx, src, src.StorageID, dst, overwrite)
+}
+
+// Copy duplicates within one storage; the copy gets new file IDs.
+func (s *Service) Copy(ctx context.Context, src *Entry, dst string, overwrite bool) (*Entry, bool, error) {
+	return s.CopyTo(ctx, src, src.StorageID, dst, overwrite)
+}

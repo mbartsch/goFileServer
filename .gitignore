@@ -1,0 +1,20 @@
+# build output
+*.exe
+
+# runtime data (databases hold password hashes and S3 keys)
+/data/
+/cmd/ncclone/data/
+*.db
+*.db-shm
+*.db-wal
+
+# local config with secrets
+/config.yaml
+
+# tools and scratch
+.cache/
+.idea/
+.omx/
+graphify-out/
+/bj
+/jar

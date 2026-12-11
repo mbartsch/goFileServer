@@ -1,0 +1,298 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"ncclone/internal/auth"
+	"ncclone/internal/dav"
+	"ncclone/internal/files"
+	"ncclone/internal/vfs"
+)
+
+const linkCookie = "ncc_link"
+
+func (h *Handler) registerShares(mux *http.ServeMux) {
+	mux.HandleFunc("GET /shares", h.sharesPage)
+	mux.HandleFunc("POST /shares", h.shareCreate)
+	mux.HandleFunc("POST /shares/{id}/delete", h.shareDelete)
+	mux.HandleFunc("POST /shares/{id}/permissions", h.sharePermissions)
+	mux.HandleFunc("GET /shares/recipients", h.recipients)
+	mux.HandleFunc("GET /zip", h.zipPage)
+	mux.HandleFunc("GET /s/{token}", h.linkPage)
+	mux.HandleFunc("GET /s/{token}/{rest...}", h.linkPage)
+	mux.HandleFunc("POST /s/{token}", h.linkUnlock)
+}
+
+type shareRow struct {
+	*vfs.Share
+	URL     string
+	Expires string
+	Perms   string
+}
+
+func (r shareRow) CanEdit() bool    { return r.Permissions&vfs.Update != 0 }
+func (r shareRow) CanCreate() bool  { return r.Permissions&vfs.Create != 0 }
+func (r shareRow) CanDelete() bool  { return r.Permissions&vfs.Delete != 0 }
+func (r shareRow) CanReshare() bool { return r.Permissions&vfs.SharePermission != 0 }
+
+func (h *Handler) sharesPage(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil {
+		http.Redirect(w, r, h.basePath()+"/login?next="+url.QueryEscape(h.basePath()+"/shares"), http.StatusSeeOther)
+		return
+	}
+	h.renderShares(w, r, id, "", http.StatusOK)
+}
+
+func (h *Handler) renderShares(w http.ResponseWriter, r *http.Request, id *auth.Identity, msg string, code int) {
+	list, err := h.FS.MyShares(r.Context(), id.User)
+	if err != nil {
+		http.Error(w, "could not list shares", http.StatusInternalServerError)
+		return
+	}
+	rows := make([]shareRow, 0, len(list))
+	for _, s := range list {
+		row := shareRow{Share: s, Perms: permText(s.Permissions)}
+		if s.Type == "link" {
+			row.URL = h.BaseURL + "/s/" + s.Token
+		}
+		if s.ExpiresAt != 0 {
+			row.Expires = time.Unix(s.ExpiresAt, 0).UTC().Format("2006-01-02")
+		}
+		rows = append(rows, row)
+	}
+	w.WriteHeader(code)
+	type incomingRow struct{ Name, Owner, Perms, Expires string }
+	var incoming []incomingRow
+	if in, err := h.FS.IncomingShares(r.Context(), id.User); err == nil {
+		for _, i := range in {
+			exp := "never"
+			if i.Expires != 0 {
+				exp = when(i.Expires)
+			}
+			incoming = append(incoming, incomingRow{i.Name, i.Owner, permText(i.Permissions), exp})
+		}
+	}
+	h.render(w, "shares.html", map[string]any{"Active": "shares", "User": id.User, "Shares": rows, "Incoming": incoming, "Message": msg, "Path": r.URL.Query().Get("path")})
+}
+
+// sharePerms reads the permission checkboxes of the create and edit forms (read is always on).
+func sharePerms(r *http.Request) int {
+	perms := vfs.Read
+	for field, bit := range map[string]int{"edit": vfs.Update, "create": vfs.Create, "delete": vfs.Delete, "reshare": vfs.SharePermission} {
+		if r.FormValue(field) != "" {
+			perms |= bit
+		}
+	}
+	return perms
+}
+
+func (h *Handler) sharePermissions(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	sid, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err == nil {
+		err = h.FS.UpdateSharePermissions(r.Context(), id.User, sid, sharePerms(r))
+	}
+	switch {
+	case errors.Is(err, files.ErrNotExist):
+		http.NotFound(w, r)
+	case err != nil:
+		h.renderShares(w, r, id, "Those permissions are not allowed for this share.", http.StatusBadRequest)
+	default:
+		http.Redirect(w, r, h.basePath()+"/shares", http.StatusSeeOther)
+	}
+}
+
+// recipients is the share form's search-as-you-type: usernames and group names containing q (3+ letters, signed-in users only).
+func (h *Handler) recipients(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	q := strings.ToLower(strings.TrimSpace(r.FormValue("q")))
+	out := []string{}
+	if id != nil && len(q) >= 3 {
+		if us, err := h.Auth.Users.List(r.Context()); err == nil && r.FormValue("type") != "group" {
+			for _, u := range us {
+				if len(out) < 25 && u.ID != id.User.ID && !u.Disabled && strings.Contains(strings.ToLower(u.Username+" "+u.DisplayName), q) {
+					out = append(out, u.Username)
+				}
+			}
+		}
+		if gs, err := h.Auth.Users.Groups(r.Context()); err == nil && r.FormValue("type") == "group" {
+			for _, g := range gs {
+				if len(out) < 25 && strings.Contains(strings.ToLower(g.Name), q) {
+					out = append(out, g.Name)
+				}
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
+func permText(p int) string {
+	s := "read"
+	if p&vfs.Update != 0 {
+		s += ", edit"
+	}
+	if p&vfs.Create != 0 {
+		s += ", create"
+	}
+	if p&vfs.Delete != 0 {
+		s += ", delete"
+	}
+	if p&vfs.SharePermission != 0 {
+		s += ", reshare"
+	}
+	return s
+}
+
+func (h *Handler) shareCreate(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	perms := sharePerms(r)
+	var expires int64
+	if d := r.FormValue("expires"); d != "" {
+		t, err := time.Parse("2006-01-02", d)
+		if err != nil {
+			h.renderShares(w, r, id, "Expiry must be a date.", http.StatusBadRequest)
+			return
+		}
+		expires = t.Add(24*time.Hour - time.Second).Unix() // valid through the end of that day (UTC)
+	}
+	p := path.Clean("/" + r.FormValue("path"))[1:]
+	_, err := h.FS.CreateShare(r.Context(), id.User, p, r.FormValue("type"), r.FormValue("recipient"), perms, expires, r.FormValue("password"))
+	switch {
+	case err == nil:
+		http.Redirect(w, r, h.basePath()+"/shares", http.StatusSeeOther)
+	case errors.Is(err, files.ErrNotExist):
+		h.renderShares(w, r, id, "That path does not exist.", http.StatusNotFound)
+	case errors.Is(err, vfs.ErrForbidden):
+		h.renderShares(w, r, id, "You are not allowed to share that.", http.StatusForbidden)
+	case errors.Is(err, vfs.ErrInvalidShare):
+		h.renderShares(w, r, id, "Check the path, recipient, permissions and expiry.", http.StatusBadRequest)
+	default:
+		http.Error(w, "could not create share", http.StatusInternalServerError)
+	}
+}
+
+func (h *Handler) shareDelete(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	sid, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err == nil {
+		err = h.FS.DeleteShare(r.Context(), id.User, sid)
+	}
+	if err != nil && !errors.Is(err, files.ErrNotExist) {
+		http.Error(w, "could not delete share", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, h.basePath()+"/shares", http.StatusSeeOther)
+}
+
+// --- public links: unauthenticated; the token (192 bits) is the credential ---------------------------------------
+
+func (h *Handler) linkUnlocked(r *http.Request, sh *vfs.Share) bool {
+	if !sh.HasPassword {
+		return true
+	}
+	c, err := r.Cookie(linkCookie)
+	if err != nil {
+		return false
+	}
+	tok, err := h.KV.Get(r.Context(), "la:"+c.Value)
+	return err == nil && tok == sh.Token
+}
+
+func (h *Handler) linkPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	token := r.PathValue("token")
+	sh, err := h.FS.LinkPublic(r.Context(), token)
+	if err != nil {
+		h.Auth.FailLink(r) // unknown tokens count against the caller, so tokens cannot be enumerated
+		if h.Auth.LinkThrottled(r) {
+			http.Error(w, "too many attempts", http.StatusTooManyRequests)
+			return
+		}
+		h.render(w, "message.html", map[string]any{"Title": "Link not found", "Text": "This link does not exist or has expired."})
+		return
+	}
+	if !h.linkUnlocked(r, sh) {
+		h.render(w, "link_password.html", map[string]any{"Token": token})
+		return
+	}
+	rel := r.PathValue("rest")
+	e, err := h.FS.LinkEntry(r.Context(), sh, rel)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if !e.IsDir {
+		be, err := h.Files.Backend(r.Context(), e.StorageID)
+		if err != nil {
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+			return
+		}
+		f, err := be.Open(r.Context(), e.Path)
+		if err != nil {
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+			return
+		}
+		defer f.Close()
+		dav.SafeDownload(w, e.Name)
+		http.ServeContent(w, r, e.Name, time.Unix(e.MTime, 0), f)
+		return
+	}
+	kids, err := h.FS.LinkChildren(r.Context(), e)
+	if err != nil {
+		http.Error(w, "unavailable", http.StatusInternalServerError)
+		return
+	}
+	type item struct {
+		Name, URL, Size string
+		IsDir           bool
+	}
+	items := make([]item, 0, len(kids))
+	base := h.basePath() + "/s/" + token
+	for _, k := range kids {
+		items = append(items, item{Name: k.Name, URL: base + "/" + escapePath(path.Join(rel, k.Name)), Size: sizeText(k.Size), IsDir: k.IsDir})
+	}
+	h.render(w, "link.html", map[string]any{"Title": sh.Name, "Items": items})
+}
+
+func (h *Handler) linkUnlock(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	if h.Auth.LinkThrottled(r) {
+		http.Error(w, "too many attempts", http.StatusTooManyRequests)
+		return
+	}
+	sh, err := h.FS.LinkPublic(r.Context(), token)
+	if err != nil || !h.FS.CheckLinkPassword(r.Context(), sh, r.FormValue("password")) {
+		h.Auth.FailLink(r)
+		w.WriteHeader(http.StatusForbidden)
+		h.render(w, "link_password.html", map[string]any{"Token": token, "Error": "Wrong password."})
+		return
+	}
+	sid := auth.RandomToken()
+	if err := h.KV.Set(r.Context(), "la:"+sid, token, time.Hour); err != nil {
+		http.Error(w, "unavailable", http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: linkCookie, Value: sid, Path: h.basePath() + "/s/", MaxAge: 3600, HttpOnly: true, Secure: h.Auth.Secure, SameSite: http.SameSiteLaxMode})
+	http.Redirect(w, r, h.basePath()+"/s/"+url.PathEscape(token), http.StatusSeeOther)
+}

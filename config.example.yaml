@@ -1,0 +1,34 @@
+# Copy to config.yaml and run: ncclone -config config.yaml
+listen: ":8080"
+# Public URL clients use. Must match what users type into the desktop client.
+base_url: "https://cloud.example.com"
+data_dir: "./data"
+
+# Reverse proxies allowed to set X-Forwarded-For (used for login throttling).
+trusted_proxies: []   # e.g. ["127.0.0.1", "10.0.0.0/8"]
+
+database:
+  driver: sqlite      # sqlite | postgres
+  dsn: ""             # sqlite: defaults to <data_dir>/ncclone.db
+  # dsn: "postgres://ncclone:secret@db:5432/ncclone?sslmode=disable"
+
+# Single sign-on (any OpenID Connect provider; Authentik example). Redirect URI to register at the provider:
+#   <base_url>/login/oidc/<id>/callback
+# Accounts bind to (provider id, subject) only; email/username never link to an existing account.
+oidc: []
+#  - id: authentik            # URL-safe, never change after users exist
+#    name: Authentik          # label on the login button
+#    issuer_url: https://auth.example.com/application/o/ncclone/
+#    client_id: ncclone
+#    client_secret: change-me
+#    scopes: [openid, profile, email, groups]
+#    username_claim: preferred_username
+#    groups_claim: groups
+#    admin_groups: [ncclone-admins]
+
+# Chunked-upload limits (the desktop client sends big files in chunks). 0 or unset = default.
+# Unfinished chunks sit on disk until the file is complete, so max_staged_mb is also the largest file you can upload.
+# uploads:
+#   max_chunk_mb: 1024      # one chunk
+#   max_staged_mb: 20480    # all unfinished uploads of one user together
+#   temp_dir: /mnt/big/ncclone-tmp   # chunk staging and upload spooling (default <data_dir>/uploads); needs room for 2x your biggest file

@@ -1,0 +1,192 @@
+// Command ncclone is a Nextcloud-client-compatible file server.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"ncclone/internal/auth"
+	"ncclone/internal/config"
+	"ncclone/internal/dav"
+	"ncclone/internal/db"
+	"ncclone/internal/files"
+	"ncclone/internal/kv"
+	"ncclone/internal/ocs"
+	"ncclone/internal/users"
+	"ncclone/internal/vfs"
+	"ncclone/internal/web"
+)
+
+func main() {
+	cfgPath := flag.String("config", os.Getenv("NCCLONE_CONFIG"), "path to config.yaml")
+	flag.Parse()
+	var err error
+	switch flag.Arg(0) {
+	case "user":
+		err = userCmd(*cfgPath, flag.Args()[1:], os.Stdin, os.Stdout)
+	case "mount":
+		err = mountCmd(*cfgPath, flag.Args()[1:], os.Stdout)
+	default:
+		err = run(*cfgPath)
+	}
+	if err != nil {
+		slog.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(cfgPath string) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	d, err := db.Open(cfg.Database.Driver, cfg.Database.DSN)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	ap, err := newServer(ctx, cfg, d)
+	if err != nil {
+		return err
+	}
+	defer ap.files.Close()
+	h, store := ap.handler, ap.kv
+	uploadDir := cfg.UploadTempDir()
+	srv := &http.Server{Addr: cfg.Listen, Handler: logRequests(h), ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute}
+	go janitor(ctx, store, uploadDir, cfg.DataDir)
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		srv.Shutdown(sctx)
+	}()
+	slog.Info("listening", "addr", cfg.Listen, "base_url", cfg.BaseURL, "db", cfg.Database.Driver)
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// newServer migrates the database and returns the full HTTP handler.
+type app struct {
+	handler http.Handler
+	kv      *kv.Store
+	files   *files.Service
+}
+
+func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) {
+	if err := d.Migrate(ctx); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	fs, err := files.New(ctx, d, cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	us := &users.Service{DB: d, Files: fs}
+	if err := bootstrapAdmin(ctx, us); err != nil {
+		return nil, err
+	}
+	store := kv.New(d)
+	if cfg.Redis != "" {
+		if store, err = kv.NewRedis(cfg.Redis); err != nil {
+			return nil, err
+		}
+	}
+	a := &auth.Auth{Users: us, KV: store, BaseURL: cfg.BaseURL, Secure: cfg.Secure(), TrustedProxies: cfg.TrustedProxies}
+	base, _ := url.Parse(cfg.BaseURL)
+	basePath := strings.TrimSuffix(base.Path, "/")
+
+	vfsvc := vfs.New(fs, us) // one instance: its lock serializes every mutation
+	vfsvc.TempDir = cfg.UploadTempDir()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status.php", ocs.Status)
+	o := &ocs.Handler{Auth: a, Files: fs, FS: vfsvc, BaseURL: cfg.BaseURL}
+	mux.Handle("/ocs/v1.php/", o)
+	mux.Handle("/ocs/v2.php/", o)
+	dh := a.Require(&dav.Handler{Files: fs, FS: vfsvc, BasePath: basePath, UploadDir: cfg.UploadTempDir(),
+		MaxChunk: cfg.Uploads.MaxChunkMB << 20, MaxStaged: cfg.Uploads.MaxStagedMB << 20})
+	mux.Handle("/remote.php/dav/", dh)
+	mux.Handle("/remote.php/webdav", dh)
+	mux.Handle("/remote.php/webdav/", dh)
+	// Clients probe these to discover the DAV root.
+	mux.Handle("/.well-known/caldav", http.RedirectHandler(cfg.BaseURL+"/remote.php/dav/", http.StatusMovedPermanently))
+	mux.Handle("/.well-known/carddav", http.RedirectHandler(cfg.BaseURL+"/remote.php/dav/", http.StatusMovedPermanently))
+	(&web.Handler{Auth: a, KV: store, Files: fs, FS: vfsvc, OIDC: cfg.OIDC, BaseURL: cfg.BaseURL}).Register(mux)
+
+	a2 := &app{handler: mux, kv: store, files: fs}
+	if basePath != "" {
+		a2.handler = http.StripPrefix(basePath, mux)
+	}
+	return a2, nil
+}
+
+// bootstrapAdmin creates the first admin from NCCLONE_ADMIN_USER / NCCLONE_ADMIN_PASSWORD when no users exist.
+func bootstrapAdmin(ctx context.Context, us *users.Service) error {
+	n, err := us.Count(ctx)
+	if err != nil || n > 0 {
+		return err
+	}
+	name, pass := os.Getenv("NCCLONE_ADMIN_USER"), os.Getenv("NCCLONE_ADMIN_PASSWORD")
+	if name == "" || pass == "" {
+		slog.Warn("no users yet: set NCCLONE_ADMIN_USER and NCCLONE_ADMIN_PASSWORD to create the first admin")
+		return nil
+	}
+	if len(pass) < 10 {
+		return errors.New("NCCLONE_ADMIN_PASSWORD must be at least 10 characters")
+	}
+	_, err = us.Create(ctx, name, "", "", pass, true)
+	if err == nil {
+		slog.Info("created admin user", "username", name)
+	}
+	return err
+}
+
+func janitor(ctx context.Context, store *kv.Store, uploadDir, dataDir string) {
+	t := time.NewTicker(15 * time.Minute)
+	defer t.Stop()
+	for {
+		if err := store.Sweep(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("kv sweep", "err", err)
+		}
+		dav.SweepUploads(uploadDir, 24*time.Hour)
+		web.SweepThumbs(dataDir, 30*24*time.Hour)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (s *statusWriter) WriteHeader(c int)           { s.code = c; s.ResponseWriter.WriteHeader(c) }
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+func logRequests(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, code: 200}
+		h.ServeHTTP(sw, r)
+		slog.Debug("http", "method", r.Method, "path", r.URL.Path, "status", sw.code, "dur", time.Since(start))
+	})
+}

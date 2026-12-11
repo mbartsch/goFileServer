@@ -1,0 +1,50 @@
+// Package storage holds the byte backends (local disk, S3).
+// Paths are slash-separated, relative to the storage root, "" is the root.
+// The DB (package files) owns identity and ETags; backends only hold bytes.
+package storage
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"time"
+)
+
+// Internal is the reserved top-level folder for versions, trash and temp files.
+const Internal = ".ncc"
+
+type Info struct {
+	Name  string
+	IsDir bool
+	Size  int64
+	MTime time.Time
+}
+
+type Backend interface {
+	Stat(ctx context.Context, p string) (Info, error) // fs.ErrNotExist when missing
+	List(ctx context.Context, dir string) ([]Info, error)
+	Open(ctx context.Context, p string) (io.ReadSeekCloser, error)
+	// Write replaces p atomically with r; size is -1 if unknown. mtime zero = now.
+	Write(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Info, error)
+	Mkdir(ctx context.Context, p string) error
+	Remove(ctx context.Context, p string) error // recursive
+	Rename(ctx context.Context, from, to string) error
+	Copy(ctx context.Context, from, to string) error // recursive
+	Close() error
+}
+
+// Open builds a backend from a storages row. dataDir anchors relative local roots.
+func Open(kind, config, dataDir string) (Backend, error) {
+	switch kind {
+	case "local":
+		var c struct{ Root string }
+		if err := json.Unmarshal([]byte(config), &c); err != nil {
+			return nil, err
+		}
+		return NewLocal(c.Root, dataDir)
+	case "s3":
+		return openS3(config)
+	}
+	return nil, fmt.Errorf("unknown storage kind %q", kind)
+}

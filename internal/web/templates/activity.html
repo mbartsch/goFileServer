@@ -1,0 +1,13 @@
+{{template "head" "Activity · ncclone"}}
+<main class="files-shell">
+{{template "header" .}}
+<section class="toolbar"><div><h1>Activity</h1><p class="muted">The latest changes to your files, kept for 90 days.</p></div></section>
+<section class="file-panel" aria-label="Recent activity">
+{{if .Rows}}
+<table class="file-table"><thead><tr><th scope="col">When · UTC</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">Item</th></tr></thead><tbody>
+{{range .Rows}}<tr><td class="file-meta">{{.When}}</td><td>{{.Who}}</td><td>{{.What}}</td><td class="file-meta">{{.Path}}</td></tr>{{end}}
+</tbody></table>
+{{if .Next}}<p><a class="button secondary" href="{{.BasePath}}/activity?before={{.Next}}">Older</a></p>{{end}}
+{{else}}<div class="empty-state"><h2>No activity yet</h2><p class="muted">Changes you and others make to your files show up here.</p></div>{{end}}
+</section>
+{{template "foot"}}

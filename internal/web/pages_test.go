@@ -1,0 +1,806 @@
+package web
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func form(kv ...string) *strings.Reader {
+	v := url.Values{}
+	for i := 0; i < len(kv); i += 2 {
+		v.Set(kv[i], kv[i+1])
+	}
+	return strings.NewReader(v.Encode())
+}
+
+func TestPagesRequireLoginAndAdminRole(t *testing.T) {
+	e := browserServer(t, "")
+	for _, p := range []string{"/shares", "/trash", "/versions?path=a", "/admin"} {
+		if w := e.request("GET", p, nil, false); w.Code != http.StatusSeeOther {
+			t.Fatalf("anonymous GET %s: %d", p, w.Code)
+		}
+	}
+	if w := e.request("GET", "/admin", nil, true); w.Code != http.StatusForbidden {
+		t.Fatalf("non-admin GET /admin: %d", w.Code)
+	}
+	for _, p := range []string{"/admin/users", "/admin/groups", "/admin/mounts"} {
+		if w := e.request("POST", p, form("username", "x", "name", "g"), true); w.Code != http.StatusForbidden {
+			t.Fatalf("non-admin POST %s: %d", p, w.Code)
+		}
+	}
+	// A cross-site POST with a valid session is refused.
+	r := httptest.NewRequest("POST", "http://example.test/shares", form("path", "x", "type", "link"))
+	r.AddCookie(e.cookie)
+	r.Header.Set("Origin", "http://evil.test")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin share create: %d", w.Code)
+	}
+}
+
+func TestShareLinkLifecycleOnWeb(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, err := e.web.FS.Mkdir(ctx, e.user, "pub"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.web.FS.Put(ctx, e.user, "pub/a.txt", strings.NewReader("hi"), 2, 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.request("POST", "/shares", form("path", "pub", "type", "link", "password", "sesame-pass"), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	page := e.request("GET", "/shares", nil, true).Body.String()
+	m := regexp.MustCompile(`/s/[0-9a-f]+`).FindString(page)
+	if m == "" || !strings.Contains(page, "(password)") {
+		t.Fatalf("link missing from page: %s", page)
+	}
+	if w := e.request("GET", m, nil, false); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Password required") {
+		t.Fatalf("anonymous link must ask for the password: %d", w.Code)
+	}
+	if w := e.request("POST", m, form("password", "wrong"), false); w.Code != http.StatusForbidden {
+		t.Fatalf("wrong password: %d", w.Code)
+	}
+	w := e.request("POST", m, form("password", "sesame-pass"), false)
+	if w.Code != http.StatusSeeOther || len(w.Result().Cookies()) == 0 {
+		t.Fatalf("right password: %d", w.Code)
+	}
+	r := httptest.NewRequest("GET", "http://example.test"+m, nil)
+	r.AddCookie(w.Result().Cookies()[0])
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, r)
+	if !strings.Contains(rec.Body.String(), "a.txt") || !strings.Contains(rec.Body.String(), m+"/a.txt") {
+		t.Fatalf("listing after unlock: %s", rec.Body)
+	}
+	id := regexp.MustCompile(`/shares/(\d+)/delete`).FindStringSubmatch(page)[1]
+	if w := e.request("POST", "/shares/"+id+"/delete", nil, true); w.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	if w := e.request("GET", m, nil, false); !strings.Contains(w.Body.String(), "not found") && !strings.Contains(w.Body.String(), "Link not found") {
+		t.Fatalf("deleted link still served: %s", w.Body)
+	}
+}
+
+func TestTrashAndVersionsPages(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	put := func(body string) {
+		if _, _, err := e.web.FS.Put(ctx, e.user, "doc.txt", strings.NewReader(body), int64(len(body)), 0, "", vfsNoCond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("one")
+	put("two!")
+	vp := e.request("GET", "/versions?path=doc.txt", nil, true).Body.String()
+	m := regexp.MustCompile(`name="version" value="(\d+)"`).FindStringSubmatch(vp)
+	if m == nil {
+		t.Fatalf("no version listed after overwrite: %s", vp)
+	}
+	if w := e.request("POST", "/versions/restore", form("path", "doc.txt", "version", m[1]), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("restore version: %d", w.Code)
+	}
+	if w := e.request("GET", "/versions?path=nope.txt", nil, true); w.Code != http.StatusNotFound {
+		t.Fatalf("versions of missing file: %d", w.Code)
+	}
+	if err := e.web.FS.Delete(ctx, e.user, "doc.txt", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	tp := e.request("GET", "/trash", nil, true).Body.String()
+	tm := regexp.MustCompile(`/trash/(\d+)/restore`).FindStringSubmatch(tp)
+	if tm == nil || !strings.Contains(tp, "doc.txt") {
+		t.Fatalf("deleted file not in trash: %s", tp)
+	}
+	if w := e.request("POST", "/trash/"+tm[1]+"/restore", nil, true); w.Code != http.StatusSeeOther {
+		t.Fatalf("restore: %d", w.Code)
+	}
+	if _, err := e.web.FS.Stat(ctx, e.user, "doc.txt"); err != nil {
+		t.Fatalf("file not back after restore: %v", err)
+	}
+}
+
+func TestLoginThrottleIsPerUsername(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, err := e.users.Create(ctx, "bob", "Bob", "", "bobs-long-password", false); err != nil {
+		t.Fatal(err)
+	}
+	try := func(user, pass string) error {
+		r := httptest.NewRequest("GET", "http://example.test/", nil).WithContext(ctx)
+		r.RemoteAddr = "192.0.2.7:1234" // same client IP for everyone: a NAT
+		r.SetBasicAuth(user, pass)
+		_, err := e.web.Auth.Authenticate(r)
+		return err
+	}
+	for i := 0; i < 30; i++ {
+		try("alice", "wrong-password")
+	}
+	if err := try("alice", "wrong-password"); err == nil || err.Error() != "too many failed logins" {
+		t.Fatalf("alice not throttled: %v", err)
+	}
+	if err := try("bob", "bobs-long-password"); err != nil {
+		t.Fatalf("bob locked out by alice's failures on the same IP: %v", err)
+	}
+}
+
+func TestAdminHappyPaths(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if err := e.users.Update(ctx, e.user.ID, "Alice", "", true, false, -1); err != nil { // make the session user an admin
+		t.Fatal(err)
+	}
+	post := func(path string, kv ...string) int { return e.request("POST", path, form(kv...), true).Code }
+	if c := post("/admin/users", "username", "carol", "password", "carols-long-password"); c != http.StatusSeeOther {
+		t.Fatalf("create user: %d", c)
+	}
+	if c := post("/admin/users", "username", "dave", "password", "short"); c != http.StatusBadRequest {
+		t.Fatalf("weak password accepted: %d", c)
+	}
+	if c := post("/admin/groups", "name", "staff"); c != http.StatusSeeOther {
+		t.Fatalf("create group: %d", c)
+	}
+	dir := t.TempDir()
+	if c := post("/admin/mounts", "point", "Team", "root", dir, "scope", "group", "scope_name", "staff"); c != http.StatusSeeOther {
+		t.Fatalf("add mount: %d", c)
+	}
+	if c := post("/admin/mounts", "point", "Bad", "root", "relative/path", "scope", "all"); c != http.StatusBadRequest {
+		t.Fatalf("relative mount root accepted: %d", c)
+	}
+	// Saving a user with an empty quota field must mean unlimited, not zero bytes.
+	if c := post("/admin/users/"+strconv.FormatInt(e.user.ID, 10), "display_name", "Alice", "admin", "on", "quota_gb", ""); c != http.StatusSeeOther {
+		t.Fatalf("update user: %d", c)
+	}
+	if u, _ := e.users.ByID(ctx, e.user.ID); u.Quota != -1 {
+		t.Fatalf("empty quota saved as %d, want -1 (unlimited)", u.Quota)
+	}
+	tab := func(name string) string { return e.request("GET", "/admin?tab="+name, nil, true).Body.String() }
+	page := tab("users") + tab("groups") + tab("mounts")
+	for _, want := range []string{"carol", "staff", "Team"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("admin page lacks %q", want)
+		}
+	}
+	m := regexp.MustCompile(`/admin/mounts/(\d+)/delete`).FindStringSubmatch(page)
+	if m == nil || post("/admin/mounts/"+m[1]+"/delete") != http.StatusSeeOther {
+		t.Fatal("unmount failed")
+	}
+	dir2 := t.TempDir()
+	// Mount edit: move the mount, make it read-only, open it to everyone.
+	if c := post("/admin/mounts", "point", "Edit", "root", dir, "scope", "group", "scope_name", "staff"); c != http.StatusSeeOther {
+		t.Fatalf("add mount: %d", c)
+	}
+	page = tab("mounts")
+	mid := regexp.MustCompile(`/admin/mounts/(\d+)/delete`).FindStringSubmatch(page)[1]
+	if c := post("/admin/mounts/"+mid, "point", "Moved", "path", dir2, "scope", "all", "read_only", "on"); c != http.StatusSeeOther {
+		t.Fatalf("edit mount: %d", c)
+	}
+	if ms, _ := e.web.FS.Mounts(ctx); len(ms) != 1 || ms[0].Point != "Moved" || ms[0].ScopeKind() != "all" || !ms[0].ReadOnly || ms[0].Path != filepath.Clean(dir2) {
+		t.Fatalf("mount after edit: %+v", ms)
+	}
+	if c := post("/admin/mounts/"+mid, "point", "Moved", "path", "relative/dir", "scope", "all"); c != http.StatusBadRequest {
+		t.Fatalf("relative path accepted: %d", c)
+	}
+	if c := post("/admin/mounts/"+mid, "point", "Moved", "path", dir2, "scope", "group", "scope_name", "nope"); c != http.StatusBadRequest {
+		t.Fatalf("edit to unknown group: %d", c)
+	}
+	// Rescan: a file dropped on disk shows up after the button, and the page reports the folder count.
+	if err := os.MkdirAll(filepath.Join(dir2, "deep"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	w := e.request("POST", "/admin/mounts/"+mid+"/rescan", form(), true)
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "scanned=2") {
+		t.Fatalf("rescan: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if !strings.Contains(e.request("GET", "/admin?tab=mounts&scanned=2", nil, true).Body.String(), "Rescan finished: 2 folders read") {
+		t.Fatal("rescan result not shown")
+	}
+	if c := post("/admin/mounts/rescan"); c != http.StatusSeeOther {
+		t.Fatalf("rescan all: %d", c)
+	}
+	post("/admin/mounts/" + mid + "/delete")
+	if w := e.request("POST", "/admin/mounts", strings.NewReader("point=Scan&root="+url.QueryEscape(dir2)+"&scope=all&scan=on"), true); !strings.Contains(w.Header().Get("Location"), "scanned=2") {
+		t.Fatalf("scan on add: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	// OIDC settings: save, keep secret on edit, appear on login page, delete.
+	oidcForm := []string{"id", "corp", "name", "Corp SSO", "issuer_url", "https://idp.example.test", "client_id", "ncc", "client_secret", "s3cret"}
+	if c := post("/admin/oidc", oidcForm...); c != http.StatusSeeOther {
+		t.Fatalf("save oidc: %d", c)
+	}
+	if c := post("/admin/oidc", "id", "bad", "issuer_url", "http://idp.example.test", "client_id", "x"); c != http.StatusBadRequest {
+		t.Fatalf("plain-http issuer accepted: %d", c)
+	}
+	if c := post("/admin/oidc", "id", "corp", "name", "Renamed", "issuer_url", "https://idp.example.test", "client_id", "ncc"); c != http.StatusSeeOther {
+		t.Fatalf("edit oidc: %d", c)
+	}
+	if ps, _ := e.users.OIDCProviders(ctx); len(ps) != 1 || ps[0].ClientSecret != "s3cret" || ps[0].Name != "Renamed" {
+		t.Fatalf("oidc after edit: %+v", ps)
+	}
+	if body := tab("sso"); strings.Contains(body, "s3cret") {
+		t.Fatal("client secret leaked into admin page")
+	}
+	if e.web.oidcByID("corp") == nil || len(e.web.oidcConfigs()) != 1 {
+		t.Fatal("saved provider not active")
+	}
+	if c := post("/admin/oidc/corp/delete"); c != http.StatusSeeOther || e.web.oidcByID("corp") != nil {
+		t.Fatalf("delete oidc: %d", c)
+	}
+	carol, _ := e.users.ByName(ctx, "carol")
+	if _, err := e.users.NewAppPassword(ctx, carol.ID, "phone"); err != nil {
+		t.Fatal(err)
+	}
+	page = tab("users")
+	ap := regexp.MustCompile(`/admin/apppasswords/(\d+)/revoke`).FindStringSubmatch(page)
+	if ap == nil || post("/admin/apppasswords/"+ap[1]+"/revoke") != http.StatusSeeOther {
+		t.Fatal("revoke app password failed")
+	}
+	gid := regexp.MustCompile(`/admin/groups/(\d+)/delete`).FindStringSubmatch(tab("groups"))[1]
+	if c := post("/admin/groups/"+gid, "name", "crew"); c != http.StatusSeeOther {
+		t.Fatalf("rename group: %d", c)
+	}
+	if c := post("/admin/users/" + strconv.FormatInt(e.user.ID, 10) + "/delete"); c != http.StatusBadRequest {
+		t.Fatalf("self-delete allowed: %d", c)
+	}
+	if c := post("/admin/users/" + strconv.FormatInt(carol.ID, 10) + "/delete"); c != http.StatusSeeOther {
+		t.Fatalf("delete user: %d", c)
+	}
+	if _, err := e.users.ByID(ctx, carol.ID); err == nil {
+		t.Fatal("user not deleted")
+	}
+}
+
+func TestSharesAndTrashAreOwnerScoped(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	bob, err := e.users.Create(ctx, "bob", "", "", "bobs-long-password", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	if err := e.web.Auth.StartSession(rec, httptest.NewRequest("GET", "http://example.test/", nil), bob); err != nil {
+		t.Fatal(err)
+	}
+	bobCookie := rec.Result().Cookies()[0]
+	asBob := func(method, p string, body *strings.Reader) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://example.test"+p, body)
+		r.AddCookie(bobCookie)
+		if method == "POST" {
+			r.Header.Set("Origin", "http://example.test")
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = e.web.FS.Mkdir(ctx, e.user, "pub")
+	must(err)
+	_, _, err = e.web.FS.Put(ctx, e.user, "pub/a.txt", strings.NewReader("hi"), 2, 0, "", vfsNoCond)
+	must(err)
+	_, _, err = e.web.FS.Put(ctx, e.user, "gone.txt", strings.NewReader("x"), 1, 0, "", vfsNoCond)
+	must(err)
+
+	// Create: bad input is rejected with the right status; a user share shows up in the recipient's tree.
+	for _, c := range []struct {
+		want int
+		kv   []string
+	}{
+		{http.StatusBadRequest, []string{"path", "pub", "type", "link", "expires", "not-a-date"}},
+		{http.StatusNotFound, []string{"path", "nope", "type", "link"}},
+		{http.StatusBadRequest, []string{"path", "pub", "type", "user", "recipient", "nobody"}},
+		{http.StatusBadRequest, []string{"path", "pub", "type", "user", "recipient", "alice"}},
+		{http.StatusBadRequest, []string{"path", "pub", "type", "link", "expires", "2000-01-01"}},
+	} {
+		if w := e.request("POST", "/shares", form(c.kv...), true); w.Code != c.want {
+			t.Errorf("create %v: got %d want %d", c.kv, w.Code, c.want)
+		}
+	}
+	r := httptest.NewRequest("POST", "http://example.test/shares", form("path", "pub", "type", "link"))
+	r.AddCookie(e.cookie)
+	r.Header.Set("Origin", "http://evil.test")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if w := httptest.NewRecorder(); func() int { e.h.ServeHTTP(w, r); return w.Code }() != http.StatusForbidden {
+		t.Error("cross-origin share create accepted")
+	}
+	if w := e.request("POST", "/shares", form("path", "pub", "type", "user", "recipient", "bob"), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("user share: %d %s", w.Code, w.Body)
+	}
+	if w := asBob("GET", "/", form()); !strings.Contains(w.Body.String(), "pub") {
+		t.Fatalf("bob does not see the share: %s", w.Body)
+	}
+
+	// Bob cannot delete alice's share; it stays.
+	page := e.request("GET", "/shares", nil, true).Body.String()
+	id := regexp.MustCompile(`/shares/(\d+)/delete`).FindStringSubmatch(page)[1]
+	asBob("POST", "/shares/"+id+"/delete", form())
+	if !strings.Contains(e.request("GET", "/shares", nil, true).Body.String(), "/shares/"+id+"/delete") {
+		t.Fatal("bob deleted alice's share")
+	}
+
+	// Bob cannot restore alice's trash entry.
+	must(e.web.FS.Delete(ctx, e.user, "gone.txt", vfsNoCond))
+	tid := regexp.MustCompile(`/trash/(\d+)/restore`).FindStringSubmatch(e.request("GET", "/trash", nil, true).Body.String())[1]
+	asBob("POST", "/trash/"+tid+"/restore", form())
+	if _, err := e.web.FS.Stat(ctx, bob, "gone.txt"); err == nil {
+		t.Fatal("bob restored alice's trash into his tree")
+	}
+	if _, err := e.web.FS.Stat(ctx, e.user, "gone.txt"); err == nil {
+		t.Fatal("bob restored alice's trash entry")
+	}
+
+	// Public link: subfolder files download, traversal and unknown tokens do not.
+	e.request("POST", "/shares", form("path", "pub", "type", "link"), true)
+	tok := regexp.MustCompile(`/s/[0-9a-f]+`).FindString(e.request("GET", "/shares", nil, true).Body.String())
+	if w := e.request("GET", tok+"/a.txt", nil, false); w.Code != http.StatusOK || w.Body.String() != "hi" {
+		t.Fatalf("link file download: %d %q", w.Code, w.Body)
+	}
+	if w := e.request("GET", tok+"/..%2f..%2fgone.txt", nil, false); w.Code == http.StatusOK {
+		t.Fatalf("link traversal served a file: %q", w.Body)
+	}
+	if w := e.request("GET", tok+"/missing.txt", nil, false); w.Code != http.StatusNotFound {
+		t.Fatalf("missing file in link: %d", w.Code)
+	}
+}
+
+func TestAccountPasswordAndQuotaBar(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, _, err := e.web.FS.Put(ctx, e.user, "f.txt", strings.NewReader("x"), 1, 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.request("GET", "/", nil, true).Body.String(); !strings.Contains(p, "used") || !strings.Contains(p, "data-action=\"move\"") {
+		t.Fatalf("home lacks usage or move button: %s", p)
+	}
+	if err := e.users.Update(ctx, e.user.ID, "Alice", "", false, false, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.request("GET", "/account", nil, true).Body.String(); !strings.Contains(p, "<progress") || !strings.Contains(p, "1.0 MiB") {
+		t.Fatalf("account page lacks quota bar: %s", p)
+	}
+	for _, c := range []struct {
+		want int
+		kv   []string
+	}{
+		{http.StatusBadRequest, []string{"current", "wrong", "new", "another-long-pass", "confirm", "another-long-pass"}},
+		{http.StatusBadRequest, []string{"current", "browser-password", "new", "another-long-pass", "confirm", "different-long-pass"}},
+		{http.StatusBadRequest, []string{"current", "browser-password", "new", "short", "confirm", "short"}},
+		{http.StatusOK, []string{"current", "browser-password", "new", "another-long-pass", "confirm", "another-long-pass"}},
+	} {
+		if w := e.request("POST", "/account/password", form(c.kv...), true); w.Code != c.want {
+			t.Errorf("password change %v: got %d want %d", c.kv, w.Code, c.want)
+		}
+	}
+	if _, ok := e.users.CheckPassword(ctx, "alice", "another-long-pass"); !ok {
+		t.Fatal("new password not active")
+	}
+	if w := e.request("GET", "/account", nil, false); w.Code != http.StatusSeeOther {
+		t.Fatalf("anonymous /account: %d", w.Code)
+	}
+}
+
+func TestTrashPurgeAndEmpty(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	for _, n := range []string{"a.txt", "b.txt"} {
+		if _, _, err := e.web.FS.Put(ctx, e.user, n, strings.NewReader("x"), 1, 0, "", vfsNoCond); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.web.FS.Delete(ctx, e.user, n, vfsNoCond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := regexp.MustCompile(`/trash/(\d+)/purge`).FindAllStringSubmatch(e.request("GET", "/trash", nil, true).Body.String(), -1)
+	if len(ids) != 2 {
+		t.Fatalf("want 2 trash rows, got %d", len(ids))
+	}
+	if w := e.request("POST", "/trash/"+ids[0][1]+"/purge", form(), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("purge: %d", w.Code)
+	}
+	if items, _ := e.web.FS.TrashItems(ctx, e.user); len(items) != 1 {
+		t.Fatalf("after purge: %d items", len(items))
+	}
+	if w := e.request("POST", "/trash/empty", form(), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("empty: %d", w.Code)
+	}
+	if items, _ := e.web.FS.TrashItems(ctx, e.user); len(items) != 0 {
+		t.Fatalf("after empty: %d items", len(items))
+	}
+	if w := e.request("POST", "/trash/empty", form(), false); w.Code != http.StatusForbidden {
+		t.Fatalf("anonymous empty: %d", w.Code)
+	}
+}
+
+func TestAccountAppPasswords(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	mine, err := e.users.NewAppPassword(ctx, e.user.ID, "my phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := e.users.Create(ctx, "mallory", "", "", "mallory-password", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.users.NewAppPassword(ctx, other.ID, "her laptop"); err != nil {
+		t.Fatal(err)
+	}
+	page := e.request("GET", "/account", nil, true).Body.String()
+	if !strings.Contains(page, "my phone") || strings.Contains(page, "her laptop") {
+		t.Fatalf("account lists the wrong app passwords: %s", page)
+	}
+	ids := regexp.MustCompile(`/account/apppasswords/(\d+)/revoke`).FindAllStringSubmatch(page, -1)
+	if len(ids) != 1 {
+		t.Fatalf("want 1 revoke form, got %d", len(ids))
+	}
+	all, _ := e.users.AppPasswords(ctx)
+	var hers int64
+	for _, a := range all {
+		if a.UserID == other.ID {
+			hers = a.ID
+		}
+	}
+	if w := e.request("POST", "/account/apppasswords/"+strconv.FormatInt(hers, 10)+"/revoke", form(), true); w.Code != http.StatusNotFound {
+		t.Fatalf("revoking another user's token: %d", w.Code)
+	}
+	if w := e.request("POST", "/account/apppasswords/"+ids[0][1]+"/revoke", form(), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("revoke own: %d", w.Code)
+	}
+	if _, ok := e.users.CheckAppPassword(ctx, "alice", mine); ok {
+		t.Fatal("revoked token still works")
+	}
+}
+
+func TestSharePermissionsEditAndRecipients(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, err := e.users.Create(ctx, "bobby", "Bobby Tables", "", "bobby-long-password", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.web.FS.Mkdir(ctx, e.user, "pub"); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.request("GET", "/shares/recipients?type=user&q=tab", nil, true); !strings.Contains(w.Body.String(), "bobby") {
+		t.Fatalf("recipient search: %s", w.Body)
+	}
+	if w := e.request("GET", "/shares/recipients?type=user&q=bo", nil, true); w.Body.String() != "[]\n" {
+		t.Fatalf("short query not empty: %s", w.Body)
+	}
+	if w := e.request("GET", "/shares/recipients?type=user&q=bobby", nil, false); w.Body.String() != "[]\n" {
+		t.Fatalf("anonymous recipient search leaked: %s", w.Body)
+	}
+	e.request("POST", "/shares", form("path", "pub", "type", "user", "recipient", "bobby"), true)
+	e.request("POST", "/shares", form("path", "pub", "type", "link"), true)
+	page := e.request("GET", "/shares", nil, true).Body.String()
+	ids := regexp.MustCompile(`/shares/(\d+)/permissions`).FindAllStringSubmatch(page, -1)
+	if len(ids) != 1 {
+		t.Fatalf("want one editable share (links are read-only), got %d", len(ids))
+	}
+	if w := e.request("POST", "/shares/"+ids[0][1]+"/permissions", form("edit", "on", "create", "on"), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("edit permissions: %d %s", w.Code, w.Body)
+	}
+	if p := e.request("GET", "/shares", nil, true).Body.String(); !strings.Contains(p, "read, edit, create") {
+		t.Fatalf("permissions not updated: %s", p)
+	}
+	if w := e.request("POST", "/shares/999999/permissions", form("edit", "on"), true); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown share: %d", w.Code)
+	}
+}
+
+func TestZipDownload(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := e.web.FS.Mkdir(ctx, e.user, "d")
+	must(err)
+	_, _, err = e.web.FS.Put(ctx, e.user, "d/in.txt", strings.NewReader("inner"), 5, 0, "", vfsNoCond)
+	must(err)
+	_, _, err = e.web.FS.Put(ctx, e.user, "top.txt", strings.NewReader("top"), 3, 0, "", vfsNoCond)
+	must(err)
+	w := e.request("GET", "/zip?n=d&n=top.txt", nil, true)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("zip: %d %s", w.Code, w.Header().Get("Content-Type"))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	must(err)
+	got := map[string]bool{}
+	for _, f := range zr.File {
+		got[f.Name] = true
+	}
+	if !got["d/in.txt"] || !got["top.txt"] || len(got) != 2 {
+		t.Fatalf("zip entries: %v", got)
+	}
+	for _, bad := range []string{"/zip?n=..", "/zip?n=a/b", "/zip", "/zip?n=missing"} {
+		if w := e.request("GET", bad, nil, true); w.Code == http.StatusOK {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+	if w := e.request("GET", "/zip?n=top.txt", nil, false); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous zip: %d", w.Code)
+	}
+}
+
+func TestSearchAcrossFolders(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, err := e.web.FS.Mkdir(ctx, e.user, "deep"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.web.FS.Put(ctx, e.user, "deep/Report-2026.txt", strings.NewReader("x"), 1, 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.request("GET", "/search?q=report", nil, true).Body.String(); !strings.Contains(p, "Report-2026.txt") || !strings.Contains(p, "My files/deep") {
+		t.Fatalf("search missed a nested file: %s", p)
+	}
+	if p := e.request("GET", "/search?q=zzzz", nil, true).Body.String(); !strings.Contains(p, "Nothing found") {
+		t.Fatalf("empty result page: %s", p)
+	}
+	if p := e.request("GET", "/search?q=r", nil, true).Body.String(); !strings.Contains(p, "at least 2") {
+		t.Fatalf("short query accepted: %s", p)
+	}
+	if w := e.request("GET", "/search?q=report", nil, false); w.Code != http.StatusSeeOther {
+		t.Fatalf("anonymous search: %d", w.Code)
+	}
+	if p := e.request("GET", "/", nil, true).Body.String(); !strings.Contains(p, `id="share-dialog"`) {
+		t.Fatal("home lacks the share dialog")
+	}
+}
+
+func TestActivityPageAndPreviewMarkup(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, _, err := e.web.FS.Put(ctx, e.user, "pic.png", strings.NewReader("x"), 1, 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	p := e.request("GET", "/activity", nil, true).Body.String()
+	if !strings.Contains(p, "You") || !strings.Contains(p, "created") || !strings.Contains(p, "pic.png") {
+		t.Fatalf("activity page: %s", p)
+	}
+	if w := e.request("GET", "/activity", nil, false); w.Code != http.StatusSeeOther {
+		t.Fatalf("anonymous activity: %d", w.Code)
+	}
+	if h := e.request("GET", "/", nil, true).Body.String(); !strings.Contains(h, `data-action="preview"`) || !strings.Contains(h, `id="preview-dialog"`) {
+		t.Fatal("home lacks the preview button or dialog")
+	}
+}
+
+func TestNotificationsPageAndBadge(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, err := e.users.Create(ctx, "sharer", "Sharer", "", "sharer-long-password", false); err != nil {
+		t.Fatal(err)
+	}
+	sharer, _ := e.users.ByName(ctx, "sharer")
+	if _, err := e.web.FS.Mkdir(ctx, sharer, "gift"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.web.FS.CreateShare(ctx, sharer, "gift", "user", "alice", 1, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if b := e.request("GET", "/notifications/count", nil, true).Body.String(); !strings.Contains(b, `"n":1`) {
+		t.Fatalf("badge count: %s", b)
+	}
+	if p := e.request("GET", "/notifications", nil, true).Body.String(); !strings.Contains(p, "Sharer shared “gift” with you") && !strings.Contains(p, "gift") {
+		t.Fatalf("notifications page: %s", p)
+	}
+	if b := e.request("GET", "/notifications/count", nil, true).Body.String(); !strings.Contains(b, `"n":0`) {
+		t.Fatalf("not marked seen: %s", b)
+	}
+	if p := e.request("GET", "/shares", nil, true).Body.String(); !strings.Contains(p, "Shared with you") || !strings.Contains(p, "sharer") {
+		t.Fatalf("incoming shares missing: %s", p)
+	}
+	if w := e.request("GET", "/notifications/count", nil, false); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous count: %d", w.Code)
+	}
+}
+
+func TestSessionsProfileAndPasswordSignOut(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	other := func() *http.Cookie {
+		rec := httptest.NewRecorder()
+		if err := e.web.Auth.StartSession(rec, httptest.NewRequest("GET", "http://example.test/", nil), e.user); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Result().Cookies()[0]
+	}
+	works := func(c *http.Cookie) bool {
+		r := httptest.NewRequest("GET", "http://example.test/account", nil)
+		r.AddCookie(c)
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w.Code == http.StatusOK
+	}
+	c1 := other()
+	page := e.request("GET", "/account", nil, true).Body.String()
+	ids := regexp.MustCompile(`/account/sessions/(\d+)/revoke`).FindAllStringSubmatch(page, -1)
+	if !strings.Contains(page, "(this browser)") || len(ids) < 1 {
+		t.Fatalf("sessions section: %s", page)
+	}
+	if w := e.request("POST", "/account/sessions/"+ids[0][1]+"/revoke", form(), true); w.Code != http.StatusSeeOther {
+		t.Fatalf("revoke: %d", w.Code)
+	}
+	if works(c1) {
+		t.Fatal("revoked session still works")
+	}
+	if w := e.request("POST", "/account/sessions/999999/revoke", form(), true); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown session: %d", w.Code)
+	}
+
+	c2 := other()
+	if w := e.request("POST", "/account/password", form("current", "browser-password", "new", "brand-new-password", "confirm", "brand-new-password"), true); w.Code != http.StatusOK {
+		t.Fatalf("password change: %d %s", w.Code, w.Body)
+	}
+	if works(c2) {
+		t.Fatal("password change left another browser signed in")
+	}
+	if w := e.request("GET", "/account", nil, true); w.Code != http.StatusOK {
+		t.Fatal("password change signed out the current browser")
+	}
+
+	if w := e.request("POST", "/account/profile", form("display_name", "Alice Q", "email", "alice@example.test"), true); w.Code != http.StatusOK {
+		t.Fatalf("profile: %d", w.Code)
+	}
+	if u, _ := e.users.ByName(ctx, "alice"); u.DisplayName != "Alice Q" || u.Email != "alice@example.test" {
+		t.Fatalf("profile not stored: %+v", u)
+	}
+	if w := e.request("POST", "/account/profile", form("display_name", "x", "email", "not-an-email"), true); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad email accepted: %d", w.Code)
+	}
+}
+
+func TestFavorites(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if _, err := e.web.FS.Mkdir(ctx, e.user, "dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.web.FS.Put(ctx, e.user, "dir/star.txt", strings.NewReader("x"), 1, 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.request("POST", "/favorites", form("path", "dir/star.txt"), true); w.Code != http.StatusNoContent {
+		t.Fatalf("toggle on: %d", w.Code)
+	}
+	if p := e.request("GET", "/favorites", nil, true).Body.String(); !strings.Contains(p, "star.txt") || !strings.Contains(p, "My files/dir") {
+		t.Fatalf("favorites page: %s", p)
+	}
+	if p := e.request("GET", "/?dir=dir", nil, true).Body.String(); !strings.Contains(p, `aria-pressed="true"`) {
+		t.Fatalf("star not shown as set: %s", p)
+	}
+	if w := e.request("POST", "/favorites", form("path", "nope.txt"), true); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown path: %d", w.Code)
+	}
+	if w := e.request("POST", "/favorites", form("path", "dir/star.txt"), true); w.Code != http.StatusNoContent {
+		t.Fatalf("toggle off: %d", w.Code)
+	}
+	if p := e.request("GET", "/favorites", nil, true).Body.String(); strings.Contains(p, "star.txt") {
+		t.Fatal("favorite not removed")
+	}
+	if w := e.request("POST", "/favorites", form("path", "dir"), false); w.Code != http.StatusForbidden {
+		t.Fatalf("anonymous toggle: %d", w.Code)
+	}
+}
+
+func TestThumbnails(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	img := image.NewNRGBA(image.Rect(0, 0, 300, 150))
+	for x := 0; x < 300; x++ {
+		for y := 0; y < 150; y++ {
+			img.Set(x, y, color.NRGBA{uint8(x), uint8(y), 80, 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.web.FS.Put(ctx, e.user, "pic.png", bytes.NewReader(buf.Bytes()), int64(buf.Len()), 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.web.FS.Put(ctx, e.user, "fake.png", strings.NewReader("not an image"), 12, 0, "", vfsNoCond); err != nil {
+		t.Fatal(err)
+	}
+	w := e.request("GET", "/thumb?path=pic.png", nil, true)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("thumb: %d %s", w.Code, w.Header().Get("Content-Type"))
+	}
+	out, err := jpeg.Decode(w.Body)
+	if err != nil || out.Bounds().Dx() != 96 || out.Bounds().Dy() != 48 {
+		t.Fatalf("thumb size: %v %v", out.Bounds(), err)
+	}
+	// The thumbnail is now cached on disk: a second request must come from there, even if the source file is gone.
+	n, err := e.web.FS.Stat(ctx, e.user, "pic.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := e.web.thumbFile(n.Entry.StorageID, n.Entry.ID, n.Entry.ETag)
+	if _, err := os.Stat(cache); err != nil {
+		t.Fatalf("thumbnail not cached: %v", err)
+	}
+	if err := os.WriteFile(cache, []byte("cached-bytes"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if w2 := e.request("GET", "/thumb?path=pic.png", nil, true); w2.Body.String() != "cached-bytes" {
+		t.Fatalf("second request did not use the cache: %q", w2.Body.String())
+	}
+	if err := os.WriteFile(cache, w.Body.Bytes(), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	SweepThumbs(e.web.Files.DataDir, 0)
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatal("SweepThumbs kept an old thumbnail")
+	}
+	r := httptest.NewRequest("GET", "http://example.test/thumb?path=pic.png", nil)
+	r.AddCookie(e.cookie)
+	r.Header.Set("If-None-Match", w.Header().Get("ETag"))
+	if rec := httptest.NewRecorder(); func() int { e.h.ServeHTTP(rec, r); return rec.Code }() != http.StatusNotModified {
+		t.Fatal("no 304 on revalidation")
+	}
+	for _, bad := range []string{"/thumb?path=fake.png", "/thumb?path=missing.png", "/thumb?path=../x.png", "/thumb?path=pic.txt"} {
+		if w := e.request("GET", bad, nil, true); w.Code != http.StatusNotFound {
+			t.Errorf("%s: %d", bad, w.Code)
+		}
+	}
+	if w := e.request("GET", "/thumb?path=pic.png", nil, false); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous thumb: %d", w.Code)
+	}
+}
+
+// Every script a template references must be served; a 404 script fails silently in the browser.
+func TestStaticScriptsAreServed(t *testing.T) {
+	e := browserServer(t, "")
+	entries, err := tmplFS.ReadDir("static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range entries {
+		if strings.HasSuffix(f.Name(), ".js") {
+			if w := e.request("GET", "/static/"+f.Name(), nil, false); w.Code != http.StatusOK {
+				t.Errorf("/static/%s: %d", f.Name(), w.Code)
+			}
+		}
+	}
+}

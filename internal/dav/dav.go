@@ -1,0 +1,355 @@
+// Package dav serves WebDAV the way the Nextcloud desktop client expects it:
+// /remote.php/dav/files/{user}/…, /remote.php/webdav/… and chunked upload v2 under /remote.php/dav/uploads/{user}/….
+package dav
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"ncclone/internal/auth"
+	"ncclone/internal/files"
+	"ncclone/internal/users"
+	"ncclone/internal/vfs"
+)
+
+type Handler struct {
+	Files     *files.Service
+	FS        *vfs.Service // authorization + mounts/shares view; all user-facing operations go through it
+	BasePath  string       // path part of base_url, "" when served at the root
+	UploadDir string       // staging area for chunked uploads
+	MaxChunk  int64        // bytes allowed in one chunk, 0 = default
+	MaxStaged int64        // bytes of unfinished uploads per user, 0 = default
+	locks     lockTable
+}
+
+var conditionsNone = vfs.Conditions{}
+
+// target is a resolved request path in the user's view.
+type target struct {
+	prefix string // URL prefix up to the user's root, e.g. /remote.php/dav/files/alice
+	path   string // path in the user's view, "" = root, no leading slash
+}
+
+const (
+	filesPrefix   = "/remote.php/dav/files/"
+	uploadsPrefix = "/remote.php/dav/uploads/"
+	legacyPrefix  = "/remote.php/webdav"
+)
+
+// validSegment rejects names that would escape a folder or that a sync client can't represent.
+func validSegment(s string) bool {
+	return s != "" && s != "." && s != ".." && len(s) <= 255 && !strings.ContainsAny(s, "/\\\x00")
+}
+
+// cleanPath turns "a//b/" into "a/b". ok is false for invalid segments.
+func cleanPath(p string) (string, bool) {
+	var segs []string
+	for _, s := range strings.Split(p, "/") {
+		if s == "" {
+			continue
+		}
+		if !validSegment(s) {
+			return "", false
+		}
+		segs = append(segs, s)
+	}
+	return strings.Join(segs, "/"), true
+}
+
+// parse maps a URL path (base path already stripped) to the authenticated user's view.
+func parse(u *users.User, urlPath string) (target, bool) {
+	var prefix, rest string
+	switch {
+	case urlPath == legacyPrefix || strings.HasPrefix(urlPath, legacyPrefix+"/"):
+		prefix, rest = legacyPrefix, urlPath[len(legacyPrefix):]
+	case strings.HasPrefix(urlPath, filesPrefix):
+		name, r, _ := strings.Cut(urlPath[len(filesPrefix):], "/")
+		if !strings.EqualFold(name, u.Username) {
+			return target{}, false
+		}
+		prefix, rest = filesPrefix+u.Username, r
+	default:
+		return target{}, false
+	}
+	p, ok := cleanPath(rest)
+	return target{prefix: prefix, path: p}, ok
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	u := auth.From(r.Context()).User
+	if strings.HasPrefix(r.URL.Path, uploadsPrefix) {
+		h.uploads(w, r, u)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, trashbinPrefix) {
+		h.trashbin(w, r, u)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, versionsPrefix) {
+		h.versions(w, r, u)
+		return
+	}
+	t, ok := parse(u, r.URL.Path)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	switch r.Method {
+	case http.MethodOptions:
+		w.Header().Set("DAV", "1, 2, 3")
+		w.Header().Set("MS-Author-Via", "DAV")
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY, LOCK, UNLOCK")
+	case "PROPFIND":
+		h.propfind(w, r, u, t)
+	case http.MethodGet, http.MethodHead:
+		h.get(w, r, u, t)
+	case "LOCK":
+		h.lock(w, r, u, t)
+	case "UNLOCK":
+		h.unlock(w, r, u, t)
+	case http.MethodPut:
+		if h.writable(w, r, u, t.path) {
+			h.put(w, r, u, t)
+		}
+	case "MKCOL":
+		h.mkcol(w, r, u, t)
+	case http.MethodDelete:
+		if h.writable(w, r, u, t.path) {
+			h.delete(w, r, u, t)
+		}
+	case "MOVE", "COPY":
+		dst, _ := h.destination(r, u)
+		if h.writable(w, r, u, dst) && (r.Method == "COPY" || h.writable(w, r, u, t.path)) {
+			h.moveCopy(w, r, u, t)
+		}
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// fail maps service errors to WebDAV status codes.
+func fail(w http.ResponseWriter, r *http.Request, err error) {
+	code := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, files.ErrNotExist), errors.Is(err, files.ErrNotDir):
+		code = http.StatusConflict // parent missing (callers handle a missing target themselves)
+	case errors.Is(err, files.ErrExist), errors.Is(err, vfs.ErrPrecondition):
+		code = http.StatusPreconditionFailed
+	case errors.Is(err, vfs.ErrForbidden):
+		code = http.StatusForbidden
+	case errors.Is(err, vfs.ErrQuota):
+		code = http.StatusInsufficientStorage
+	case errors.Is(err, vfs.ErrConflict):
+		code = http.StatusConflict
+	case errors.Is(err, files.ErrIsDir):
+		code = http.StatusMethodNotAllowed
+	case errors.Is(err, files.ErrInvalid):
+		code = http.StatusForbidden
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, vfs.ErrChecksum):
+		code = http.StatusBadRequest
+	}
+	if code == http.StatusInternalServerError {
+		slog.Error("dav", "method", r.Method, "path", r.URL.Path, "err", err)
+	}
+	http.Error(w, http.StatusText(code), code)
+}
+
+func (h *Handler) lookup(w http.ResponseWriter, r *http.Request, u *users.User, p string) *vfs.Node {
+	n, err := h.FS.Stat(r.Context(), u, p)
+	if errors.Is(err, files.ErrNotExist) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil
+	}
+	if err != nil {
+		fail(w, r, err)
+		return nil
+	}
+	return n
+}
+
+func quote(etag string) string { return `"` + etag + `"` }
+
+// conditions reads If-Match / If-None-Match; vfs checks them under its lock.
+func conditions(r *http.Request) vfs.Conditions {
+	return vfs.Conditions{IfMatch: r.Header.Get("If-Match"), IfNoneMatch: r.Header.Get("If-None-Match")}
+}
+
+func (h *Handler) fileHeaders(w http.ResponseWriter, e *files.Entry) {
+	w.Header().Set("OC-FileId", h.Files.OCID(e.ID))
+	w.Header().Set("OC-ETag", quote(e.ETag))
+	w.Header().Set("ETag", quote(e.ETag))
+}
+
+func (h *Handler) get(w http.ResponseWriter, r *http.Request, u *users.User, t target) {
+	n := h.lookup(w, r, u, t.path)
+	if n == nil {
+		return
+	}
+	e := n.Entry
+	if e.IsDir {
+		http.Error(w, "is a folder", http.StatusMethodNotAllowed)
+		return
+	}
+	be, err := h.Files.Backend(r.Context(), e.StorageID)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	f, err := be.Open(r.Context(), e.Path)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	defer f.Close()
+	h.fileHeaders(w, e)
+	if e.Checksum != "" {
+		w.Header().Set("OC-Checksum", e.Checksum)
+	}
+	SafeDownload(w, e.Name)
+	http.ServeContent(w, r, e.Name, time.Unix(e.MTime, 0), f)
+}
+
+func contentType(name string) string {
+	if t := mime.TypeByExtension(path.Ext(name)); t != "" {
+		return t
+	}
+	return "application/octet-stream"
+}
+
+// mtimeHeader parses X-OC-MTime (unix seconds, sometimes sent with a fraction).
+func mtimeHeader(r *http.Request) int64 {
+	f, err := strconv.ParseFloat(r.Header.Get("X-OC-MTime"), 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	return int64(f)
+}
+
+// store writes body to p and sends the response the client expects after an upload. Reports success.
+func (h *Handler) store(w http.ResponseWriter, r *http.Request, u *users.User, p string, body io.Reader, size int64) bool {
+	if p == "" {
+		http.Error(w, "cannot write the root", http.StatusForbidden)
+		return false
+	}
+	cond := conditions(r)
+	if r.Method == "MOVE" && r.Header.Get("Overwrite") == "F" {
+		cond.IfNoneMatch = "*"
+	}
+	mtime := mtimeHeader(r)
+	n, created, err := h.FS.Put(r.Context(), u, p, body, size, mtime, r.Header.Get("OC-Checksum"), cond)
+	if err != nil {
+		fail(w, r, err)
+		return false
+	}
+	h.fileHeaders(w, n.Entry)
+	if mtime != 0 {
+		w.Header().Set("X-OC-MTime", "accepted")
+	}
+	if created {
+		w.WriteHeader(http.StatusCreated)
+	} else {
+		w.WriteHeader(http.StatusNoContent)
+	}
+	return true
+}
+
+func (h *Handler) put(w http.ResponseWriter, r *http.Request, u *users.User, t target) {
+	h.store(w, r, u, t.path, r.Body, r.ContentLength)
+}
+
+func (h *Handler) mkcol(w http.ResponseWriter, r *http.Request, u *users.User, t target) {
+	if r.ContentLength > 0 {
+		http.Error(w, "MKCOL body not supported", http.StatusUnsupportedMediaType)
+		return
+	}
+	if t.path == "" {
+		http.Error(w, "exists", http.StatusMethodNotAllowed)
+		return
+	}
+	n, err := h.FS.Mkdir(r.Context(), u, t.path)
+	if errors.Is(err, files.ErrExist) {
+		http.Error(w, "exists", http.StatusMethodNotAllowed)
+		return
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.fileHeaders(w, n.Entry)
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (h *Handler) delete(w http.ResponseWriter, r *http.Request, u *users.User, t target) {
+	if h.lookup(w, r, u, t.path) == nil {
+		return
+	}
+	if err := h.FS.Delete(r.Context(), u, t.path, conditions(r)); err != nil {
+		fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// destination parses the Destination header into a path in the same user's view.
+func (h *Handler) destination(r *http.Request, u *users.User) (string, bool) {
+	d, err := url.Parse(r.Header.Get("Destination"))
+	if err != nil || d.Path == "" {
+		return "", false
+	}
+	p, ok := strings.CutPrefix(d.Path, h.BasePath)
+	if !ok {
+		return "", false
+	}
+	t, ok := parse(u, p)
+	return t.path, ok && t.path != ""
+}
+
+func (h *Handler) moveCopy(w http.ResponseWriter, r *http.Request, u *users.User, t target) {
+	dst, ok := h.destination(r, u)
+	if !ok {
+		http.Error(w, "bad destination", http.StatusBadRequest)
+		return
+	}
+	if h.lookup(w, r, u, t.path) == nil {
+		return
+	}
+	overwrite := !strings.EqualFold(r.Header.Get("Overwrite"), "F")
+	op := h.FS.Move
+	if r.Method == "COPY" {
+		op = h.FS.Copy
+	}
+	res, created, err := op(r.Context(), u, t.path, dst, overwrite, conditions(r))
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	h.fileHeaders(w, res.Entry)
+	if created {
+		w.WriteHeader(http.StatusCreated)
+	} else {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// SafeDownload sets download headers so an uploaded .html/.svg can never run script on our origin
+// (session cookie + same-origin DAV would let it act as the viewer). Only plain images and PDFs render inline.
+func SafeDownload(w http.ResponseWriter, name string) {
+	ct := contentType(name)
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	switch ct {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf":
+	default:
+		h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	}
+}

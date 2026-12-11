@@ -1,0 +1,212 @@
+{{template "head" "Admin · ncclone"}}
+<main class="files-shell">
+{{template "header" .}}
+<section class="toolbar"><div><h1>Administration</h1><p class="muted">Users, groups and server folders mounted into user trees.</p></div></section>
+{{if ge .Scanned 0}}<p class="notice" role="status">Rescan finished: {{.Scanned}} folder{{if ne .Scanned 1}}s{{end}} read.</p>{{end}}
+{{if .Message}}<p class="notice error" role="alert">{{.Message}}</p>{{end}}
+
+<nav class="tabs" aria-label="Administration sections">
+  <a href="{{.BasePath}}/admin?tab=users"{{if eq .Tab "users"}} aria-current="page"{{end}}>Users</a>
+  <a href="{{.BasePath}}/admin?tab=groups"{{if eq .Tab "groups"}} aria-current="page"{{end}}>Groups</a>
+  <a href="{{.BasePath}}/admin?tab=folders"{{if eq .Tab "folders"}} aria-current="page"{{end}}>Group folders</a>
+  <a href="{{.BasePath}}/admin?tab=mounts"{{if eq .Tab "mounts"}} aria-current="page"{{end}}>Mounts</a>
+  <a href="{{.BasePath}}/admin?tab=sso"{{if eq .Tab "sso"}} aria-current="page"{{end}}>Single sign-on</a>
+</nav>
+
+{{if eq .Tab "users"}}
+<section aria-label="Users">
+<details class="add"><summary>New user</summary>
+<form method="post" action="{{.BasePath}}/admin/users">
+  <div class="form-grid">
+    <div class="field"><label for="nu">Username</label><input id="nu" name="username" required autocomplete="off"></div>
+    <div class="field"><label for="nd">Display name</label><input id="nd" name="display_name"></div>
+    <div class="field"><label for="ne">Email</label><input id="ne" name="email" type="email"></div>
+    <div class="field"><label for="np">Password (min 10 characters)</label><input id="np" name="password" type="password" autocomplete="new-password" required></div>
+  </div>
+  <label class="check"><input type="checkbox" name="admin"> Administrator</label>
+  <div class="form-actions"><button type="submit">Create user</button></div>
+</form></details>
+
+<div class="rows users" role="list">
+  <div class="rows-head" aria-hidden="true"><span>User</span><span class="hide-sm">Email</span><span class="hide-sm">Groups</span><span>Quota</span><span></span></div>
+{{range .Users}}{{$u := .}}<details role="listitem">
+  <summary><span><strong>{{.Username}}</strong>{{if .DisplayName}}{{if ne .DisplayName .Username}}<br><span class="muted">{{.DisplayName}}</span>{{end}}{{end}}
+    {{if .IsAdmin}} <span class="badge">admin</span>{{end}}{{if .Disabled}} <span class="badge off">disabled</span>{{end}}</span>
+    <span class="hide-sm muted">{{if .Email}}{{.Email}}{{else}}–{{end}}</span>
+    <span class="hide-sm">{{range $.Groups}}{{if index $u.Groups .ID}}<span class="badge">{{.Name}}</span> {{end}}{{end}}</span>
+    <span class="muted">{{if .QuotaGB}}{{.QuotaGB}} GB{{else}}unlimited{{end}}</span>
+    <span class="chev" aria-hidden="true">›</span></summary>
+  <div class="row-body">
+    <form method="post" action="{{$.BasePath}}/admin/users/{{.ID}}">
+      <div class="form-grid">
+        <div class="field"><label for="dn{{.ID}}">Display name</label><input id="dn{{.ID}}" name="display_name" value="{{.DisplayName}}"></div>
+        <div class="field"><label for="em{{.ID}}">Email</label><input id="em{{.ID}}" name="email" value="{{.Email}}"></div>
+        <div class="field"><label for="q{{.ID}}">Quota (GB, empty = unlimited)</label><input id="q{{.ID}}" name="quota_gb" inputmode="decimal" value="{{.QuotaGB}}"></div>
+        <div class="field"><label for="pw{{.ID}}">New password (empty = keep)</label><input id="pw{{.ID}}" name="password" type="password" autocomplete="new-password"></div>
+      </div>
+      <div class="checks">
+        <label class="check"><input type="checkbox" name="admin"{{if .IsAdmin}} checked{{end}}> Administrator</label>
+        <label class="check"><input type="checkbox" name="disabled"{{if .Disabled}} checked{{end}}> Disabled</label>
+        {{range $.Groups}}<label class="check"><input type="checkbox" name="group" value="{{.ID}}"{{if index $u.Groups .ID}} checked{{end}}> Group {{.Name}}</label>{{end}}
+      </div>
+      <div class="form-actions"><button type="submit">Save {{.Username}}</button></div>
+    </form>
+{{if .AppPasswords}}    <table class="data-table"><caption>App passwords of {{.Username}}</caption><thead><tr><th>Name</th><th>Last used</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>
+{{range .AppPasswords}}      <tr><td>{{.Name}}</td><td>{{if .LastUsed}}{{unixDate .LastUsed}}{{else}}never{{end}}</td><td class="row-actions"><form method="post" action="{{$.BasePath}}/admin/apppasswords/{{.ID}}/revoke"><button class="small danger" type="submit">Revoke</button></form></td></tr>
+{{end}}    </tbody></table>
+{{end}}    <form method="post" action="{{$.BasePath}}/admin/users/{{.ID}}/delete" class="danger-zone"><span class="muted">Deleting removes the account; its files stay on the server.</span> <button class="small danger" type="submit">Delete {{.Username}}</button></form>
+  </div>
+</details>{{end}}
+</div>
+</section>
+{{end}}
+
+{{if eq .Tab "groups"}}
+<section aria-label="Groups">
+<form method="post" action="{{.BasePath}}/admin/groups" class="add-inline">
+  <label class="sr-only" for="gn">New group name</label><input id="gn" name="name" placeholder="New group name" required><button type="submit">Create group</button>
+</form>
+<div class="rows groups">
+{{range .Groups}}  <div class="group-row">
+    <form method="post" action="{{$.BasePath}}/admin/groups/{{.ID}}"><label class="sr-only" for="gr{{.ID}}">Group name</label><input id="gr{{.ID}}" name="name" value="{{.Name}}" required> <button class="small secondary" type="submit">Rename</button></form>
+    <form method="post" action="{{$.BasePath}}/admin/groups/{{.ID}}/delete"><button class="small danger" type="submit">Delete {{.Name}}</button></form>
+  </div>
+{{else}}  <p class="muted empty-row">No groups yet.</p>
+{{end}}</div>
+</section>
+{{end}}
+
+{{if eq .Tab "folders"}}
+<section aria-label="Group folders">
+<p class="muted">A group folder is a shared folder the server keeps in its own data directory. Each group you give access sees it by name in their file tree, read-only or read-write. A member of several groups gets the best access. For a folder that already exists on the server, use Mounts instead.</p>
+<details class="add"><summary>New group folder</summary>
+<form method="post" action="{{.BasePath}}/admin/folders">
+  <div class="form-grid">
+    <div class="field"><label for="gfn">Name in the file tree</label><input id="gfn" name="name" required></div>
+    <div class="field"><label for="gfq">Quota (GB, empty = unlimited)</label><input id="gfq" name="quota_gb" inputmode="decimal"></div>
+  </div>
+  <p class="muted">Give it groups after creating it.</p>
+  <div class="form-actions"><button type="submit">Create folder</button></div>
+</form></details>
+{{if .Folders}}<div class="rows folders">
+  <div class="rows-head"><span>Name</span><span>Groups</span><span>Used</span><span></span></div>
+{{range .Folders}}<details>
+  <summary><span><strong>{{.Name}}</strong></span><span class="hide-sm">{{range $i, $g := .Groups}}{{if $i}}, {{end}}{{$g.Name}}{{if not $g.Write}} (read-only){{end}}{{else}}<span class="muted">no groups: nobody sees it</span>{{end}}</span><span>{{bytes .Used}}{{if ge .Quota 0}} of {{bytes .Quota}}{{end}}</span><span class="chev" aria-hidden="true">›</span></summary>
+  <div class="row-body">
+    <form method="post" action="{{$.BasePath}}/admin/folders/{{.ID}}">
+      <div class="form-grid">
+        <div class="field"><label for="fn{{.ID}}">Name in the file tree</label><input id="fn{{.ID}}" name="name" required value="{{.Name}}"></div>
+        <div class="field"><label for="fq{{.ID}}">Quota (GB, empty = unlimited)</label><input id="fq{{.ID}}" name="quota_gb" inputmode="decimal" value="{{.QuotaGB}}"></div>
+      </div>
+      <fieldset class="access"><legend>Who can use it</legend>
+      {{range .Access}}<div class="access-row"><label class="check"><input type="checkbox" name="g_{{.ID}}"{{if .Has}} checked{{end}}> {{.Name}}</label>
+        <label class="check"><input type="checkbox" name="w_{{.ID}}"{{if .Write}} checked{{end}}> may change files</label></div>
+      {{else}}<p class="muted">No groups yet: create one on the Groups tab.</p>{{end}}</fieldset>
+      <div class="form-actions"><button type="submit">Save folder</button></div>
+    </form>
+    <form method="post" action="{{$.BasePath}}/admin/folders/{{.ID}}/delete" class="danger-zone"><span class="muted">Deleting removes the folder from everyone's tree. The files stay in the server's data directory.</span> <button class="small danger" type="submit">Delete {{.Name}}</button></form>
+  </div>
+</details>{{end}}
+</div>{{else}}<p class="muted">No group folders yet.</p>{{end}}
+</section>
+{{end}}
+
+{{if eq .Tab "mounts"}}
+<section aria-label="Mounts">
+<p class="muted">A mount shows a folder of this server inside users' file trees at the given name. Changes made directly on disk or in the bucket appear when a folder is opened; Rescan reads everything now.</p>
+<form method="post" action="{{.BasePath}}/admin/mounts/rescan" class="add-inline"><button class="small secondary" type="submit">Rescan all mounts</button></form>
+<details class="add"><summary>Add a local folder</summary>
+<form method="post" action="{{.BasePath}}/admin/mounts">
+  <div class="form-grid">
+    <div class="field"><label for="mp">Name in the file tree</label><input id="mp" name="point" required></div>
+    <div class="field"><label for="mr">Absolute folder path on the server</label><input id="mr" name="root" required placeholder="/srv/shared or D:\shared"> <button type="button" class="small secondary" data-browse="mr" data-base="{{.BasePath}}">Browse server folders…</button></div>
+    <div class="field"><label for="ms">Visible to</label><select id="ms" name="scope"><option value="all">Everyone</option><option value="user">One user</option><option value="group">One group</option></select></div>
+    <div class="field"><label for="msn">User or group name (when not everyone)</label><input id="msn" name="scope_name"></div>
+  </div>
+  <label class="check"><input type="checkbox" name="read_only"> Read-only</label>
+  <label class="check"><input type="checkbox" name="scan"> Scan it now (read every folder, instead of as users open them)</label>
+  <div class="form-actions"><button type="submit">Add mount</button></div>
+</form></details>
+<details class="add"><summary>Add an S3 bucket</summary>
+<form method="post" action="{{.BasePath}}/admin/mounts">
+  <input type="hidden" name="kind" value="s3">
+  <div class="form-grid">
+    <div class="field"><label for="s3p">Name in the file tree</label><input id="s3p" name="point" required></div>
+    <div class="field"><label for="s3e">Endpoint (host[:port])</label><input id="s3e" name="endpoint" required placeholder="s3.amazonaws.com or minio.lan:9000"></div>
+    <div class="field"><label for="s3b">Bucket</label><input id="s3b" name="bucket" required></div>
+    <div class="field"><label for="s3x">Folder inside the bucket (optional)</label><input id="s3x" name="prefix"></div>
+    <div class="field"><label for="s3a">Access key</label><input id="s3a" name="access_key" autocomplete="off"></div>
+    <div class="field"><label for="s3s">Secret key</label><input id="s3s" name="secret_key" type="password" autocomplete="new-password"></div>
+    <div class="field"><label for="s3r">Region (optional)</label><input id="s3r" name="region"></div>
+    <div class="field"><label for="s3o">Visible to</label><select id="s3o" name="scope"><option value="all">Everyone</option><option value="user">One user</option><option value="group">One group</option></select></div>
+    <div class="field"><label for="s3n">User or group name (when not everyone)</label><input id="s3n" name="scope_name"></div>
+  </div>
+  <div class="checks">
+    <label class="check"><input type="checkbox" name="use_ssl" checked> Use HTTPS</label>
+    <label class="check"><input type="checkbox" name="path_style"> Path-style addressing (MinIO and most self-hosted)</label>
+    <label class="check"><input type="checkbox" name="read_only"> Read-only</label>
+    <label class="check"><input type="checkbox" name="scan"> Scan it now (read every folder, instead of as users open them)</label>
+  </div>
+  <div class="form-actions"><button type="submit">Add S3 mount</button></div>
+</form></details>
+
+{{if .Mounts}}<div class="rows mounts" role="list">
+  <div class="rows-head" aria-hidden="true"><span>Name</span><span class="hide-sm">Server folder</span><span class="hide-sm">Visible to</span><span>Mode</span><span></span></div>
+{{range .Mounts}}<details role="listitem">
+  <summary><strong>{{.Point}}</strong><span class="hide-sm muted">{{.Where}}</span><span class="hide-sm">{{.Scope}}</span><span>{{if .ReadOnly}}read-only{{else}}read-write{{end}}</span><span class="chev" aria-hidden="true">›</span></summary>
+  <div class="row-body">
+    <form method="post" action="{{$.BasePath}}/admin/mounts/{{.ID}}">
+      <div class="form-grid">
+        <div class="field"><label for="ep{{.ID}}">Name in the file tree</label><input id="ep{{.ID}}" name="point" required value="{{.Point}}"></div>
+        <div class="field"><label for="ed{{.ID}}">{{if eq .Kind "s3"}}Folder inside the bucket{{else}}Server folder{{end}}</label><input id="ed{{.ID}}" name="path" value="{{.Path}}"{{if ne .Kind "s3"}} required{{end}}>{{if ne .Kind "s3"}} <button type="button" class="small secondary" data-browse="ed{{.ID}}" data-base="{{$.BasePath}}">Browse server folders…</button>{{end}}</div>
+        <div class="field"><label for="es{{.ID}}">Visible to</label><select id="es{{.ID}}" name="scope"><option value="all"{{if eq .ScopeKind "all"}} selected{{end}}>Everyone</option><option value="user"{{if eq .ScopeKind "user"}} selected{{end}}>One user</option><option value="group"{{if eq .ScopeKind "group"}} selected{{end}}>One group</option></select></div>
+        <div class="field"><label for="en{{.ID}}">User or group name (when not everyone)</label><input id="en{{.ID}}" name="scope_name" value="{{.ScopeName}}"></div>
+      </div>
+      <label class="check"><input type="checkbox" name="read_only"{{if .ReadOnly}} checked{{end}}> Read-only</label>
+      <p class="muted">Changing the path shows that location instead. Files that exist only in the old path leave the tree but stay where they are.</p>
+      <div class="form-actions"><button type="submit">Save mount</button></div>
+    </form>
+    <form method="post" action="{{$.BasePath}}/admin/mounts/{{.ID}}/rescan" class="add-inline"><button class="small secondary" type="submit">Rescan {{.Point}} now</button></form>
+    <form method="post" action="{{$.BasePath}}/admin/mounts/{{.ID}}/delete" class="danger-zone"><span class="muted">The folder or bucket itself is not touched.</span> <button class="small danger" type="submit">Unmount {{.Point}}</button></form>
+  </div>
+</details>{{end}}
+</div>{{else}}<p class="muted">No mounts yet.</p>{{end}}
+</section>
+{{end}}
+
+{{if eq .Tab "sso"}}
+<section aria-label="Single sign-on">
+<p class="muted">Redirect URL to register at the provider: <code>{{.BaseURL}}/login/oidc/&lt;id&gt;/callback</code>. Providers from the config file are listed but cannot be edited here. Secrets are never shown; leave the secret empty to keep the stored one.</p>
+<details class="add"><summary>Add a provider</summary>{{template "oidcform" .NewOIDC}}</details>
+<div class="rows sso" role="list">
+{{range .OIDCFile}}  <div class="group-row" role="listitem"><span><strong>{{.ID}}</strong> <span class="muted">{{.IssuerURL}}</span></span> <span class="badge">config file</span></div>
+{{end}}{{range .OIDCSaved}}<details role="listitem">
+  <summary class="sso-summary"><span><strong>{{.ID}}</strong> <span class="muted">{{.IssuerURL}}</span></span><span class="chev" aria-hidden="true">›</span></summary>
+  <div class="row-body">{{template "oidcform" .}}
+    <form method="post" action="{{.BasePath}}/admin/oidc/{{.ID}}/delete" class="danger-zone"><span class="muted">Users who signed in with it keep their accounts but cannot sign in this way.</span> <button class="small danger" type="submit">Delete {{.ID}}</button></form>
+  </div>
+</details>{{else}}{{if not $.OIDCFile}}  <p class="muted empty-row">No providers yet.</p>{{end}}{{end}}
+</div>
+</section>
+{{end}}
+
+{{define "oidcform"}}<form method="post" action="{{.BasePath}}/admin/oidc">
+  <div class="form-grid">
+    <div class="field"><label for="o{{.ID}}i">Id (a-z 0-9 _ -)</label><input id="o{{.ID}}i" name="id" required value="{{.ID}}"{{if .ID}} readonly{{end}}></div>
+    <div class="field"><label for="o{{.ID}}n">Button name</label><input id="o{{.ID}}n" name="name" value="{{.Name}}"></div>
+    <div class="field"><label for="o{{.ID}}u">Issuer URL (https)</label><input id="o{{.ID}}u" name="issuer_url" required value="{{.IssuerURL}}"></div>
+    <div class="field"><label for="o{{.ID}}c">Client id</label><input id="o{{.ID}}c" name="client_id" required value="{{.ClientID}}"></div>
+    <div class="field"><label for="o{{.ID}}s">Client secret</label><input id="o{{.ID}}s" name="client_secret" type="password" autocomplete="new-password"{{if not .ID}} required{{end}}></div>
+    <div class="field"><label for="o{{.ID}}o">Scopes (empty = openid profile email)</label><input id="o{{.ID}}o" name="scopes" value="{{range $i, $x := .Scopes}}{{if $i}} {{end}}{{$x}}{{end}}"></div>
+    <div class="field"><label for="o{{.ID}}a">Username claim</label><input id="o{{.ID}}a" name="username_claim" value="{{.UsernameClaim}}"></div>
+    <div class="field"><label for="o{{.ID}}d">Display name claim</label><input id="o{{.ID}}d" name="display_name_claim" value="{{.DisplayNameClaim}}"></div>
+    <div class="field"><label for="o{{.ID}}e">Email claim</label><input id="o{{.ID}}e" name="email_claim" value="{{.EmailClaim}}"></div>
+    <div class="field"><label for="o{{.ID}}g">Groups claim</label><input id="o{{.ID}}g" name="groups_claim" value="{{.GroupsClaim}}"></div>
+    <div class="field"><label for="o{{.ID}}m">Admin groups (comma separated)</label><input id="o{{.ID}}m" name="admin_groups" value="{{range $i, $x := .AdminGroups}}{{if $i}}, {{end}}{{$x}}{{end}}"></div>
+    <div class="field"><label for="o{{.ID}}b">Admin claim</label><input id="o{{.ID}}b" name="admin_claim" value="{{.AdminClaim}}"></div>
+  </div>
+  <div class="form-actions"><button type="submit">Save provider</button></div>
+</form>{{end}}
+</main>
+{{if eq .Tab "mounts"}}<script src="{{.BasePath}}/static/admin.js" defer></script>{{end}}
+{{template "foot"}}

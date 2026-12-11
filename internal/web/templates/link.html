@@ -1,0 +1,8 @@
+{{template "head" .Title}}
+<main class="auth-card" style="width:min(44rem,calc(100% - 2rem))">
+<h1>{{.Title}}</h1>
+{{if .Items}}<table><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>
+{{range .Items}}<tr><td><a href="{{.URL}}">{{.Name}}{{if .IsDir}}/{{end}}</a></td><td>{{if not .IsDir}}{{.Size}}{{end}}</td></tr>{{end}}
+</tbody></table>{{else}}<p class="muted">This folder is empty.</p>{{end}}
+</main>
+{{template "foot"}}

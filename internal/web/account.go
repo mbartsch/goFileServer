@@ -1,0 +1,246 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+
+	"ncclone/internal/auth"
+	"ncclone/internal/users"
+)
+
+func (h *Handler) registerAccount(mux *http.ServeMux) {
+	mux.HandleFunc("GET /account", h.accountPage)
+	mux.HandleFunc("GET /activity", h.activityPage)
+	mux.HandleFunc("GET /notifications", h.notificationsPage)
+	mux.HandleFunc("GET /notifications/count", h.notificationCount)
+	mux.HandleFunc("POST /account/password", h.accountPassword)
+	mux.HandleFunc("POST /account/profile", h.accountProfile)
+	mux.HandleFunc("POST /account/sessions/{id}/revoke", h.sessionRevoke)
+	mux.HandleFunc("POST /account/sessions/revoke-others", h.sessionRevokeOthers)
+	mux.HandleFunc("POST /account/apppasswords/{id}/revoke", h.accountRevoke)
+}
+
+func (h *Handler) accountPage(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil {
+		http.Redirect(w, r, h.basePath()+"/login?next="+url.QueryEscape(h.basePath()+"/account"), http.StatusSeeOther)
+		return
+	}
+	h.renderAccount(w, r, id, "", false, http.StatusOK)
+}
+
+func (h *Handler) renderAccount(w http.ResponseWriter, r *http.Request, id *auth.Identity, msg string, ok bool, code int) {
+	data := map[string]any{"Active": "account", "User": id.User, "Message": msg, "Success": ok}
+	if used, quota, err := h.FS.Usage(r.Context(), id.User); err == nil {
+		data["UsedText"] = sizeText(used)
+		if quota >= 0 {
+			data["QuotaText"], data["QuotaUsed"], data["QuotaMax"] = sizeText(quota), used, quota
+		}
+	}
+	type row struct {
+		ID                  int64
+		Name, Created, Used string
+	}
+	var apps []row
+	if all, err := h.Auth.Users.AppPasswords(r.Context()); err == nil {
+		for _, a := range all {
+			if a.UserID == id.User.ID {
+				used := "never"
+				if a.LastUsed != 0 {
+					used = when(a.LastUsed)
+				}
+				apps = append(apps, row{a.ID, a.Name, when(a.CreatedAt), used})
+			}
+		}
+	}
+	data["AppPasswords"] = apps
+	type sessionRow struct {
+		ID                 int64
+		Created, IP, Agent string
+		Current            bool
+	}
+	var sessions []sessionRow
+	if list, err := h.Auth.Sessions(r, id.User); err == nil {
+		for _, x := range list {
+			sessions = append(sessions, sessionRow{x.ID, when(x.Created), x.IP, x.Agent, x.Current})
+		}
+	}
+	data["Sessions"] = sessions
+	data["Email"] = id.User.Email
+	data["DisplayName"] = id.User.DisplayName
+	w.WriteHeader(code)
+	h.render(w, "account.html", data)
+}
+
+// accountPassword changes the signed-in user's own password; the current one must be given again.
+// Existing sessions and app passwords stay valid (same gap as the CLI reset).
+func (h *Handler) accountPassword(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if _, ok := h.Auth.Users.CheckPassword(r.Context(), id.User.Username, r.FormValue("current")); !ok {
+		h.renderAccount(w, r, id, "Current password is wrong, or this account signs in with SSO and has no password.", false, http.StatusBadRequest)
+		return
+	}
+	if r.FormValue("new") != r.FormValue("confirm") {
+		h.renderAccount(w, r, id, "The new passwords do not match.", false, http.StatusBadRequest)
+		return
+	}
+	switch err := h.Auth.Users.SetPassword(r.Context(), id.User.ID, r.FormValue("new")); {
+	case errors.Is(err, users.ErrWeakPassword):
+		h.renderAccount(w, r, id, "The new password must be 10 to 72 characters.", false, http.StatusBadRequest)
+	case err != nil:
+		http.Error(w, "could not change password", http.StatusInternalServerError)
+	default:
+		h.Auth.RevokeOtherSessions(r, id.User) // a changed password signs every other browser out; app passwords stay
+		h.renderAccount(w, r, id, "Password changed. Other browsers were signed out.", true, http.StatusOK)
+	}
+}
+
+// accountRevoke removes one of the signed-in user's own app passwords (other users' ids are treated as missing).
+func (h *Handler) accountRevoke(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	n, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	all, err := h.Auth.Users.AppPasswords(r.Context())
+	if err != nil {
+		http.Error(w, "could not list app passwords", http.StatusInternalServerError)
+		return
+	}
+	for _, a := range all {
+		if a.ID == n && a.UserID == id.User.ID {
+			if err := h.Auth.Users.RevokeAppPassword(r.Context(), n); err != nil {
+				http.Error(w, "could not revoke", http.StatusInternalServerError)
+				return
+			}
+			http.Redirect(w, r, h.basePath()+"/account", http.StatusSeeOther)
+			return
+		}
+	}
+	http.NotFound(w, r)
+}
+
+type activityRow struct{ When, Who, What, Path string }
+
+// activityPage lists the newest events on the user's files (own actions and other people's changes in their storage).
+func (h *Handler) activityPage(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil {
+		http.Redirect(w, r, h.basePath()+"/login?next="+url.QueryEscape(h.basePath()+"/activity"), http.StatusSeeOther)
+		return
+	}
+	const page = 50
+	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	list, err := h.FS.Activity(r.Context(), id.User, page+1, before)
+	if err != nil {
+		http.Error(w, "could not load activity", http.StatusInternalServerError)
+		return
+	}
+	var next int64
+	if len(list) > page {
+		list, next = list[:page], list[page-1].ID
+	}
+	rows := make([]activityRow, 0, len(list))
+	for _, e := range list {
+		who := e.Actor
+		if e.Actor == id.User.Username {
+			who = "You"
+		}
+		rows = append(rows, activityRow{When: when(e.At), Who: who, What: e.Kind, Path: "My files/" + e.Path})
+	}
+	h.render(w, "activity.html", map[string]any{"Active": "activity", "User": id.User, "Rows": rows, "Next": next})
+}
+
+type notificationRow struct {
+	When, Message, Link string
+	Unread              bool
+}
+
+// notificationsPage lists the user's messages and marks them seen once shown.
+func (h *Handler) notificationsPage(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil {
+		http.Redirect(w, r, h.basePath()+"/login?next="+url.QueryEscape(h.basePath()+"/notifications"), http.StatusSeeOther)
+		return
+	}
+	list, err := h.FS.Notifications(r.Context(), id.User, 100)
+	if err != nil {
+		http.Error(w, "could not load notifications", http.StatusInternalServerError)
+		return
+	}
+	rows := make([]notificationRow, 0, len(list))
+	for _, n := range list {
+		rows = append(rows, notificationRow{When: when(n.At), Message: n.Message, Link: h.basePath() + n.Link, Unread: n.Unread})
+	}
+	h.render(w, "notifications.html", map[string]any{"Active": "notifications", "User": id.User, "Rows": rows})
+	_ = h.FS.MarkNotificationsSeen(r.Context(), id.User)
+}
+
+// notificationCount feeds the header badge: {"n": unread}.
+func (h *Handler) notificationCount(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil {
+		http.Error(w, "sign in first", http.StatusUnauthorized)
+		return
+	}
+	n, _ := h.FS.UnreadNotifications(r.Context(), id.User)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(map[string]int{"n": n})
+}
+
+func (h *Handler) accountProfile(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := h.Auth.Users.SetProfile(r.Context(), id.User.ID, r.FormValue("display_name"), r.FormValue("email")); err != nil {
+		h.renderAccount(w, r, id, "That name or email is not valid.", false, http.StatusBadRequest)
+		return
+	}
+	fresh, err := h.Auth.Users.ByID(r.Context(), id.User.ID)
+	if err == nil {
+		id.User = fresh
+	}
+	h.renderAccount(w, r, id, "Profile saved.", true, http.StatusOK)
+}
+
+func (h *Handler) sessionRevoke(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	n, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || h.Auth.RevokeSession(r.Context(), id.User, n) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, h.basePath()+"/account", http.StatusSeeOther)
+}
+
+func (h *Handler) sessionRevokeOthers(w http.ResponseWriter, r *http.Request) {
+	id := h.session(r)
+	if id == nil || !h.Auth.SameOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := h.Auth.RevokeOtherSessions(r, id.User); err != nil {
+		http.Error(w, "could not sign the other browsers out", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, h.basePath()+"/account", http.StatusSeeOther)
+}
