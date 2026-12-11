@@ -235,3 +235,7 @@ Not done from the "1-to-1" list: sessions list is per-browser only (no device na
   - Permissions are unchanged, because the row and `vfs` stay the authority.
 - **Cost and risk:** S3 egress and request cost on reads of cold files, and the target storage becoming a single point of failure for those files. Show both in the rule editor.
 - **Order of work:** (1) `files.Open` seam with no behavior change, (2) `accessed_at` tracking, (3) migration and the mover with one hard-coded rule under test, (4) rules table and admin UI, (5) dry-run report ("this rule would move 12,000 files, 41 GB").
+
+## Retention and limits (2026-12-11)
+- **Retention was never run** (found by audit): `retention.trash_days` / `version_days` were read from config and never used. The hourly janitor round (`janitorTick` in `cmd/ncclone/main.go`) now calls `app.prune` -> `vfs.Prune`. 0 keeps everything forever. `files.Prune` removes at most 500 versions and 500 trash items per call (`pruneBatch`), and one failing item no longer stops the rest (errors are joined and logged). `TestJanitorPrunesExpiredTrash` covers the wiring. Not tested: the batch cap.
+- Web UI and OCS request bodies are capped at 1 MiB (`limitBodies`); `/remote.php/` (DAV, uploads) is exempt.

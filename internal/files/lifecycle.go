@@ -721,10 +721,16 @@ func (s *Service) Recover(ctx context.Context) error {
 	return nil
 }
 
-// Prune permanently removes expired history. Nonpositive ages disable that class of retention.
+// pruneBatch caps the items one Prune call removes, so a big backlog is cleared over several runs instead of
+// holding storage locks for a long time.
+const pruneBatch = 500
+
+// Prune permanently removes expired history, at most pruneBatch items of each kind per call. Nonpositive ages disable
+// that class of retention. One failing item does not stop the others; the errors are returned together.
 func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration) error {
+	var errs []error
 	if versionAge > 0 {
-		rows, err := s.DB.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at FROM versions WHERE created_at < ?`, time.Now().Add(-versionAge).Unix())
+		rows, err := s.DB.Query(ctx, `SELECT id, file_id, storage_id, blob_path, size, mtime, checksum, created_at FROM versions WHERE created_at < ? ORDER BY created_at LIMIT ?`, time.Now().Add(-versionAge).Unix(), pruneBatch)
 		if err != nil {
 			return err
 		}
@@ -744,14 +750,14 @@ func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration)
 		rows.Close()
 		for _, v := range expired {
 			if err := s.underLock(ctx, v.StorageID, func() error { return s.removeVersion(ctx, v) }); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
 	if trashAge <= 0 {
-		return nil
+		return errors.Join(errs...)
 	}
-	rows, err := s.DB.Query(ctx, `SELECT `+trashCols+` FROM trash WHERE deleted_at < ?`, time.Now().Add(-trashAge).Unix())
+	rows, err := s.DB.Query(ctx, `SELECT `+trashCols+` FROM trash WHERE deleted_at < ? ORDER BY deleted_at LIMIT ?`, time.Now().Add(-trashAge).Unix(), pruneBatch)
 	if err != nil {
 		return err
 	}
@@ -771,10 +777,10 @@ func (s *Service) Prune(ctx context.Context, versionAge, trashAge time.Duration)
 	rows.Close()
 	for _, t := range expired {
 		if err := s.underLock(ctx, t.StorageID, func() error { return s.PurgeTrash(ctx, t) }); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // underLock runs fn holding the storage's lock when the VFS has set one.

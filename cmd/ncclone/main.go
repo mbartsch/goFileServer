@@ -69,7 +69,7 @@ func run(cfgPath string) error {
 	h, store := ap.handler, ap.kv
 	uploadDir := cfg.UploadTempDir()
 	srv := &http.Server{Addr: cfg.Listen, Handler: logRequests(h), ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute}
-	go janitor(ctx, store, uploadDir, cfg.DataDir)
+	go janitor(ctx, store, uploadDir, cfg.DataDir, ap.prune)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -88,6 +88,8 @@ type app struct {
 	handler http.Handler
 	kv      *kv.Store
 	files   *files.Service
+	// prune removes expired trash and old versions per the retention settings (nothing when both are 0).
+	prune func(context.Context) error
 }
 
 func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) {
@@ -130,9 +132,12 @@ func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) 
 	(&web.Handler{Auth: a, KV: store, Files: fs, FS: vfsvc, OIDC: cfg.OIDC, BaseURL: cfg.BaseURL,
 		ThumbRetryAfter: time.Duration(cfg.Thumbnails.RetryAfterHours) * time.Hour, ThumbGiveUpAfter: time.Duration(cfg.Thumbnails.GiveUpAfterHours) * time.Hour}).Register(mux)
 
-	a2 := &app{handler: mux, kv: store, files: fs}
+	a2 := &app{handler: limitBodies(mux), kv: store, files: fs}
+	a2.prune = func(ctx context.Context) error {
+		return vfsvc.Prune(ctx, time.Duration(cfg.Retention.VersionDays)*24*time.Hour, time.Duration(cfg.Retention.TrashDays)*24*time.Hour)
+	}
 	if basePath != "" {
-		a2.handler = http.StripPrefix(basePath, mux)
+		a2.handler = http.StripPrefix(basePath, a2.handler)
 	}
 	return a2, nil
 }
@@ -158,23 +163,45 @@ func bootstrapAdmin(ctx context.Context, us *users.Service) error {
 	return err
 }
 
-func janitor(ctx context.Context, store *kv.Store, uploadDir, dataDir string) {
+func janitor(ctx context.Context, store *kv.Store, uploadDir, dataDir string, prune func(context.Context) error) {
 	t := time.NewTicker(15 * time.Minute)
 	defer t.Stop()
 	for i := 0; ; i++ {
-		if err := store.Sweep(ctx); err != nil && ctx.Err() == nil {
-			slog.Warn("kv sweep", "err", err)
-		}
-		dav.SweepUploads(uploadDir, 24*time.Hour)
-		if i%4 == 0 { // hourly: the sweep stats every cached file
-			web.SweepThumbs(dataDir, 30*24*time.Hour)
-		}
+		janitorTick(ctx, store, uploadDir, dataDir, prune, i)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// janitorTick is one 15-minute round. Every fourth round (hourly) also sweeps thumbnails, which stats every cached
+// file, and removes expired trash and versions.
+func janitorTick(ctx context.Context, store *kv.Store, uploadDir, dataDir string, prune func(context.Context) error, i int) {
+	if err := store.Sweep(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("kv sweep", "err", err)
+	}
+	dav.SweepUploads(uploadDir, 24*time.Hour)
+	if i%4 != 0 {
+		return
+	}
+	web.SweepThumbs(dataDir, 30*24*time.Hour)
+	if err := prune(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("retention prune", "err", err)
+	}
+}
+
+// limitBodies caps request bodies of the web UI and OCS at 1 MiB; DAV (uploads) is exempt.
+func limitBodies(h http.Handler) http.Handler {
+	small := http.MaxBytesHandler(h, 1<<20)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/remote.php/") {
+			h.ServeHTTP(w, r)
+			return
+		}
+		small.ServeHTTP(w, r)
+	})
 }
 
 type statusWriter struct {
