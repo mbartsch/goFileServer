@@ -3,6 +3,11 @@
 Read this first. Then read `docs/DESIGN.md` (architecture) and `README.md` (how to run).
 Last updated: 2026-12-12.
 
+## README overview (2026-12-12)
+
+- Replaced the archived-output placeholders at the start of `README.md` with the project title and an overview of browser access, Nextcloud desktop sync, sharing, recovery, storage and deployment options.
+- Documentation only. Reviewed the introduction against the current design; `git diff --check` is clean. Runtime tests were not repeated.
+
 ## Friendly startup and CLI errors (2026-12-12)
 
 - Fatal command errors go directly to stderr with an `Error:` prefix, preserving real line breaks in usage text. Runtime logs keep their existing structured format.

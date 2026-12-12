@@ -1,5 +1,11 @@
-[caveman: aged Write/Edit input archived (1576 bytes) — use caveman_retrieve for verbatim bytes]
-<<ccr:ccr_3a90e4c5b9a73fea19d9eac8cfda4d7a>>
+# goFileServer (ncclone)
+
+goFileServer is a self-hosted file server for storing, sharing and syncing files. It provides a browser interface and a WebDAV API compatible with the Nextcloud desktop client, so you can access files from the web or keep folders in sync across computers.
+
+You can upload and download files, organize folders, share files with other users or through public links, and recover deleted files or earlier versions. It supports multiple users, group folders and OpenID Connect sign-in.
+
+Files can live on local disks or S3-compatible storage, with SQLite or PostgreSQL storing accounts and file metadata. The server is written in Go and runs as the `ncclone` binary or in Docker.
+
 ## Docker
 
 Build locally with Docker Desktop or Docker Engine (Linux containers):
