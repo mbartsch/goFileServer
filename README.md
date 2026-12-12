@@ -1,5 +1,29 @@
 [caveman: aged Write/Edit input archived (1576 bytes) — use caveman_retrieve for verbatim bytes]
 <<ccr:ccr_3a90e4c5b9a73fea19d9eac8cfda4d7a>>
+## Docker
+
+Build locally with Docker Desktop or Docker Engine (Linux containers):
+
+```sh
+docker build -t ncclone:local .
+docker run -d --name ncclone -p 127.0.0.1:8080:8080 \
+  -v ncclone-data:/data \
+  -e NCCLONE_BASE_URL=http://localhost:8080 \
+  -e NCCLONE_ADMIN_USER=admin \
+  -e NCCLONE_ADMIN_PASSWORD='replace-with-a-long-random-password' \
+  ncclone:local
+```
+
+Open http://localhost:8080. The image runs as UID/GID `65532:65532`; the named volume holds the SQLite database, files, versions, trash and upload staging. Keep that volume when replacing the container. Admin credentials are used only when the database has no users. Remove the bootstrap password from the container environment after creating the first admin.
+
+For deployment, set `NCCLONE_BASE_URL` to the public HTTPS URL and put a TLS reverse proxy in front. For PostgreSQL, Redis, OIDC, proxy trust or other settings, mount your config read-only and use `-e NCCLONE_CONFIG=/config/config.yaml`. For example, add `--mount type=bind,source=/absolute/path/config.yaml,target=/config/config.yaml,readonly` to `docker run`. Keep `data_dir: /data`; leave the SQLite DSN empty unless selecting PostgreSQL. The config must be readable by UID 65532, and any bind-mounted storage must be writable by that UID. Do not copy secrets into the image.
+
+Run admin commands with `docker exec ncclone /usr/local/bin/ncclone user list`. Verify a local image with `bash scripts/test-docker.sh ncclone:local` (requires Docker, Bash and curl).
+
+CI tests Go on Linux (with PostgreSQL and the race detector) and Windows, then builds a Linux amd64 image and tests startup, an authenticated upload, CLI access and persistence across container replacement. Pull requests build and test without publishing. Pushes to `master` publish `ghcr.io/mbartsch/gofileserver:master` and a `sha-...` tag using `GITHUB_TOKEN`.
+
+To release, run the **Release** workflow from the default branch in GitHub Actions, or use `gh workflow run release.yml --ref master`. Like KyroTerm, it starts at `0.0.0` and then increments the patch of the highest stable tag (existing `v` prefixes are accepted). Concurrent release runs are serialized. It runs the same CI checks, publishes the image with version, major/minor, SHA and `latest` tags, then creates the GitHub release with commit notes and the pull command. Tag creation alone does not publish an image. Published images can replace `ncclone:local` in the command above. GHCR package visibility is managed in GitHub; private images require `docker login ghcr.io`.
+
 ## Managing users from the command line
 
 `ncclone -config config.yaml user list|add|passwd|delete|enable|disable|admin`. It reads the database directly, so it works with the server stopped or running. Lost the admin password: `ncclone -config config.yaml user passwd admin`.

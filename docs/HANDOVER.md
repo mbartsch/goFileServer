@@ -1,7 +1,16 @@
 # Handover — ncclone
 
 Read this first. Then read `docs/DESIGN.md` (architecture) and `README.md` (how to run).
-Last updated: 2026-12-11.
+Last updated: 2026-12-12.
+
+## Docker packaging (2026-12-12)
+
+- Added a Go 1.27.4 multi-stage Dockerfile with a static binary, TLS CA certificates, AGPL license, non-root UID/GID 65532, port 8080 and persistent `/data`. Default config uses the existing environment variables and SQLite. A build-context allowlist excludes local config, runtime data and tooling.
+- CI now builds and smoke-tests a Linux amd64 image after Linux/PostgreSQL/race and Windows tests. PRs never publish; pushes to `master` publish development `master` and SHA tags to `ghcr.io/mbartsch/gofileserver` with the built-in GitHub token.
+- `scripts/test-docker.sh` checks startup, authenticated PUT/GET, admin CLI and data persistence after replacing the container, with a read-only root filesystem. README documents build, run, config, storage ownership and registry tags.
+- Integrated the newer `master` commit `a476b08` before release preparation. Fresh verification: `docker build -t ncclone:local .` produced a Linux amd64 image (56,943,841 bytes) as UID/GID 65532; `scripts/test-docker.sh ncclone:local` passed, including volume persistence across container replacement. Go build, tests (137 across 14 packages) and vet passed. The previous workflow/Dockerfile/script lint checks passed; final release-workflow validation is pending.
+- `.github/workflows/release.yml` follows `mbartsch/KyroTerm@fc789b8`: manual dispatch from the default branch, serialized runs, build before release, and automatic stable patch versions starting at plain `0.0.0`. It calls the existing CI workflow, publishes the tested source as a versioned GHCR image (plus major/minor, SHA and `latest`), then creates a GitHub release with commit notes and a pull command. Publishing stays in the same workflow because tags/releases created by `GITHUB_TOKEN` do not start another workflow. The version script has isolated Git-fixture tests covering first release, plain/prefixed tags, patch increments and ignored prerelease/invalid tags.
+- Workflow lint (actionlint), ShellCheck and the release-version fixture tests passed. The remote has no tags, and version selection returns `0.0.0`. Requested next step: commit, push and run Release; live publishing verification is pending. KyroTerm's unrelated Pages/native-installer workflows are not copied; this server's release artifact is the container image.
 
 ## PostgreSQL verification (2026-12-11)
 - Use a dedicated Docker PostgreSQL 17 container with tmpfs database storage and no host mounts. Never use this checkout's `data/`, running server, or another test's database/root.

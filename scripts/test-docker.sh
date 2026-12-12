@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image="${1:-ncclone:test}"
+container="ncclone-smoke-$$-$RANDOM"
+volume="$container-data"
+password="docker-smoke-password"
+
+cleanup() {
+    docker logs "$container" 2>/dev/null || true
+    docker rm --force "$container" >/dev/null 2>&1 || true
+    docker volume rm "$volume" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+start_server() {
+    docker run --detach --name "$container" \
+        --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+        --publish 127.0.0.1::8080 \
+        --volume "$volume:/data" \
+        --env NCCLONE_BASE_URL=http://localhost \
+        --env NCCLONE_ADMIN_USER=admin \
+        --env "NCCLONE_ADMIN_PASSWORD=$password" "$image" >/dev/null
+    url="http://$(docker port "$container" 8080/tcp)"
+    curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 \
+        "$url/status.php"
+}
+
+start_server
+curl --fail --silent --show-error --user "admin:$password" \
+    --request PUT --data-binary 'docker smoke test' \
+    "$url/remote.php/dav/files/admin/smoke.txt"
+docker exec "$container" /usr/local/bin/ncclone user list
+docker stop --time 35 "$container" >/dev/null
+docker rm "$container" >/dev/null
+start_server
+actual=$(curl --fail --silent --show-error --user "admin:$password" \
+    "$url/remote.php/dav/files/admin/smoke.txt")
+test "$actual" = 'docker smoke test'
