@@ -108,6 +108,15 @@ func (h *Handler) jobStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *jobSet) run(base context.Context, fs *vfs.Service, u *users.User, j *job, paths []string, conflict string, res *vfs.Reservation) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("transfer job panicked", "id", j.ID, "op", j.Op, "panic", p)
+			s.update(j, func() {
+				j.Current, j.ended = "", time.Now()
+				j.State, j.Error = "failed", "failed unexpectedly (see the server log)"
+			})
+		}
+	}()
 	defer res.Done()
 	s.mu.Lock()
 	cancel := j.cancel

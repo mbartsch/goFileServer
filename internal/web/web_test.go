@@ -152,7 +152,7 @@ func TestBrowserRequiresCookieAndShowsEmptyState(t *testing.T) {
 func TestBrowserFilenamesAreEscaped(t *testing.T) {
 	const name = `<img src=x onerror=alert(1)> & "quoted".txt`
 	w := httptest.NewRecorder()
-	render(w, "home.html", map[string]any{
+	render(w, http.StatusOK, "home.html", map[string]any{
 		"User": &users.User{DisplayName: "Alice"}, "Crumbs": []breadcrumb{{Name: "Home", URL: "/", Current: true}},
 		"Items": []fileItem{{Entry: &files.Entry{Name: name, ETag: "etag"}, URL: "/safe", DAVURL: "/safe"}},
 	})
@@ -168,7 +168,7 @@ func TestBrowserPrefixLoginFormsAndFlow(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `action="/cloud/login"`) || !strings.Contains(w.Body.String(), `value="/cloud/"`) {
 		t.Fatalf("prefixed login form: %d %s", w.Code, w.Body)
 	}
-	for _, next := range []string{"", "/", "//evil.example/", `/\evil.example`, "/outside", "/cloud/../outside", "/cloud/%2e%2e/outside"} {
+	for _, next := range []string{"", "/", "https://evil.example/", "//evil.example/", `/\evil.example`, "/outside", "/cloud/../outside", "/cloud/%2e%2e/outside"} {
 		form := url.Values{"username": {"alice"}, "password": {"browser-password"}, "next": {next}}
 		w = e.request("POST", "/cloud/login", strings.NewReader(form.Encode()), false)
 		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/cloud/" {

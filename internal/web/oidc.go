@@ -115,8 +115,7 @@ type oidcState struct {
 }
 
 func (h *Handler) oidcFail(w http.ResponseWriter, msg string, code int) {
-	w.WriteHeader(code)
-	h.render(w, "message.html", map[string]any{"Title": "Sign-in failed", "Text": msg})
+	h.render(w, code, "message.html", map[string]any{"Title": "Sign-in failed", "Text": msg})
 }
 
 func (h *Handler) oidcStart(w http.ResponseWriter, r *http.Request) {

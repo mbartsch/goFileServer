@@ -2,13 +2,15 @@
 
 Audit date: 2026-12-11. Read-only audit. No code was changed. Tests: `go vet` clean, `go test ./...` passes (137 tests). Race detector not run (no C compiler). Nothing run against PostgreSQL, real S3 or a desktop client.
 
+Resolution update (2026-12-12): all seven **Must fix** findings below are repaired. The original findings remain as an audit record. Regression tests cover redirect validation, DAV lock enforcement, account/login throttling, HTML headers, job panic recovery, shutdown ordering and session-revocation failures. Full suites pass on SQLite (161 tests) and isolated PostgreSQL (162 tests), plus `go vet ./...`, formatting and diff checks. See `docs/HANDOVER.md` for details and validation limits.
+
 ## What this repo does
 
 ncclone is a self-hosted file server, like Nextcloud. Users log in on a web page or with a desktop sync app, then browse, upload, share and trash files. Files live in a local folder or an S3 bucket. Account and share data live in SQLite or PostgreSQL.
 
 Load assumed: one server, tens of users, a few desktop clients syncing, occasional large copies. Not thousands of simultaneous users.
 
-## Must fix
+## Must fix (resolved 2026-12-12)
 
 1. **Login can send users to any website** (`internal/web/web.go:110`)
    - What this is: After login, the server sends the user to the page they asked for (`next`). It should only allow pages on this server.

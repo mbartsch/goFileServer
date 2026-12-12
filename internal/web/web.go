@@ -81,13 +81,14 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	}
 }
 
-func render(w http.ResponseWriter, name string, data any) {
+func render(w http.ResponseWriter, code int, name string, data any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Frame-Options", "DENY") // the grant page must not be clickjackable
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Pages use only their own scripts and styles (inline style attributes, no inline scripts). Extra protection
 	// on top of template escaping.
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+	w.WriteHeader(code)
 	if err := tmpl.ExecuteTemplate(w, name, data); err != nil {
 		slog.Error("template", "name", name, "err", err)
 	}
@@ -98,16 +99,17 @@ func (h *Handler) basePath() string {
 	return strings.TrimRight(u.Path, "/")
 }
 
-func (h *Handler) render(w http.ResponseWriter, name string, data map[string]any) {
+func (h *Handler) render(w http.ResponseWriter, code int, name string, data map[string]any) {
 	data["BasePath"] = h.basePath()
-	render(w, name, data)
+	render(w, code, name, data)
 }
 
 // localNext only allows paths inside this server's public prefix (no open redirect).
 func (h *Handler) localNext(s string) string {
 	u, err := url.Parse(s)
 	base := h.basePath()
-	if err == nil && len(s) <= 2048 && // it is stored in the kv for unauthenticated requests !u.IsAbs() && u.Host == "" && strings.HasPrefix(u.Path, "/") &&
+	// The path is stored in the kv for unauthenticated requests.
+	if err == nil && len(s) <= 2048 && !u.IsAbs() && u.Host == "" && strings.HasPrefix(u.Path, "/") &&
 		!strings.HasPrefix(u.Path, "//") && !strings.ContainsAny(u.Path, "\\\r\n") &&
 		(base == "" || path.Clean(u.Path) == base || strings.HasPrefix(path.Clean(u.Path), base+"/")) {
 		return s
@@ -116,7 +118,7 @@ func (h *Handler) localNext(s string) string {
 }
 
 func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
-	h.render(w, "login.html", map[string]any{"Next": h.localNext(r.URL.Query().Get("next")), "Providers": h.oidcConfigs()})
+	h.render(w, http.StatusOK, "login.html", map[string]any{"Next": h.localNext(r.URL.Query().Get("next")), "Providers": h.oidcConfigs()})
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -133,8 +135,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		if err == auth.ErrThrottled {
 			msg = "Too many failed attempts. Try again later."
 		}
-		w.WriteHeader(http.StatusUnauthorized)
-		h.render(w, "login.html", map[string]any{"Next": next, "Error": msg, "Username": r.FormValue("username"), "Providers": h.oidcConfigs()})
+		h.render(w, http.StatusUnauthorized, "login.html", map[string]any{"Next": next, "Error": msg, "Username": r.FormValue("username"), "Providers": h.oidcConfigs()})
 		return
 	}
 	if err := h.Auth.StartSession(w, r, id.User); err != nil {
@@ -177,8 +178,7 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 	}
 	dir, kids, err := h.FS.Children(r.Context(), id.User, p)
 	if errors.Is(err, files.ErrNotExist) || errors.Is(err, files.ErrNotDir) || errors.Is(err, files.ErrInvalid) || errors.Is(err, vfs.ErrForbidden) {
-		w.WriteHeader(http.StatusNotFound)
-		h.render(w, "message.html", map[string]any{"Title": "Folder not found", "Text": "This folder may have been moved or deleted."})
+		h.render(w, http.StatusNotFound, "message.html", map[string]any{"Title": "Folder not found", "Text": "This folder may have been moved or deleted."})
 		return
 	}
 	if err != nil {
@@ -224,7 +224,7 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 			data["QuotaText"], data["QuotaUsed"], data["QuotaMax"] = sizeText(quota), used, quota
 		}
 	}
-	h.render(w, "home.html", data)
+	h.render(w, http.StatusOK, "home.html", data)
 }
 
 type breadcrumb struct {
@@ -318,8 +318,7 @@ func (h *Handler) flowPage(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	raw, err := h.KV.Get(r.Context(), "lf:"+token)
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		h.render(w, "message.html", map[string]any{"Title": "Link expired", "Text": "This login link is invalid or has expired. Start the login again from your client."})
+		h.render(w, http.StatusNotFound, "message.html", map[string]any{"Title": "Link expired", "Text": "This login link is invalid or has expired. Start the login again from your client."})
 		return
 	}
 	id := h.session(r)
@@ -330,7 +329,7 @@ func (h *Handler) flowPage(w http.ResponseWriter, r *http.Request) {
 	}
 	var f flow
 	json.Unmarshal([]byte(raw), &f)
-	h.render(w, "grant.html", map[string]any{"User": id.User, "Token": token, "Client": f.Client})
+	h.render(w, http.StatusOK, "grant.html", map[string]any{"User": id.User, "Token": token, "Client": f.Client})
 }
 
 func (h *Handler) flowGrant(w http.ResponseWriter, r *http.Request) {
@@ -341,7 +340,7 @@ func (h *Handler) flowGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := h.KV.Take(r.Context(), "lf:"+r.FormValue("token"))
 	if err != nil {
-		h.render(w, "message.html", map[string]any{"Title": "Link expired", "Text": "Start the login again from your client."})
+		h.render(w, http.StatusOK, "message.html", map[string]any{"Title": "Link expired", "Text": "Start the login again from your client."})
 		return
 	}
 	var f flow
@@ -360,7 +359,7 @@ func (h *Handler) flowGrant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
 	}
-	h.render(w, "message.html", map[string]any{"Title": "Account connected", "Text": "You can close this window and return to your client."})
+	h.render(w, http.StatusOK, "message.html", map[string]any{"Title": "Account connected", "Text": "You can close this window and return to your client."})
 }
 
 // humanBytes prints sizes the way the quota fields take them: decimal units, so 1 GB = 1e9 bytes.

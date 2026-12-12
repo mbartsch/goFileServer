@@ -57,6 +57,9 @@ func (h *Handler) trashbin(w http.ResponseWriter, r *http.Request, u *users.User
 		seg := strings.TrimPrefix(rest, "trash/")
 		for _, t := range items {
 			if trashSegment(t) == seg {
+				if !h.writable(w, r, u, t.ViewPath) {
+					return
+				}
 				if _, err := h.FS.RestoreTrash(r.Context(), u, t.ID); err != nil {
 					fail(w, r, err)
 					return

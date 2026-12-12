@@ -3,6 +3,16 @@
 Read this first. Then read `docs/DESIGN.md` (architecture) and `README.md` (how to run).
 Last updated: 2026-12-12.
 
+## Must-fix audit repairs (2026-12-12)
+
+- Findings 1, 3, 4 and 7 from `pending-sec.md` are repaired: login redirects reject external URLs, account password checks share login throttling, HTML rendering sets security headers before its explicit status, and password changes report session-revocation failures without claiming sign-out succeeded.
+- Updated every HTML render caller and the authentication throttle caller. Added regression coverage for root and prefixed redirects, headers as received by clients across success/error pages, shared account/login throttling, and failed session deletion on both SQL dialects.
+- Finding 5 is repaired: background transfer panics are logged and become failed jobs; regression coverage proves reservations, cancellation and execution slots are released and another copy can complete.
+- Finding 6 is repaired: server lifecycle waits for HTTP shutdown and janitor exit before deferred dependency cleanup, including listener failures. Shutdown errors propagate and the existing 30-second timeout force-closes connections.
+- Finding 2 is repaired: chunk finalization and trash/version restoration check DAV locks against the resolved target path before mutation. Three regressions prove 423 responses preserve staged chunks, trash entries and current/version bytes, and valid lock tokens permit restoration.
+- Fresh proof: full SQLite suite passed (161 tests across 14 packages) and full PostgreSQL suite passed (162 tests across 14 packages). All 10 DAV tests, 18 web security regression tests/subtests, six job tests and eight CLI tests passed. `go vet ./...`, Go formatting and `git diff --check` are clean. PostgreSQL used a dedicated tmpfs container with no host data mounts; it was removed after testing.
+- All seven must-fix audit items are complete. Remaining audit findings are listed in `pending-sec.md`. No dependencies were added. Race detection and real S3/desktop integrations were not run for these repairs. The 30-second timeout itself has not been waited out in tests; handlers that ignore cancellation can continue after forced close.
+
 ## Docker packaging (2026-12-12)
 
 - Added a Go 1.27.4 multi-stage Dockerfile with a static binary, TLS CA certificates, AGPL license, non-root UID/GID 65532, port 8080 and persistent `/data`. Default config uses the existing environment variables and SQLite. A build-context allowlist excludes local config, runtime data and tooling.

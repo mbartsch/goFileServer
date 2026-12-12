@@ -73,19 +73,23 @@ func (h *Handler) renderAccount(w http.ResponseWriter, r *http.Request, id *auth
 	data["Sessions"] = sessions
 	data["Email"] = id.User.Email
 	data["DisplayName"] = id.User.DisplayName
-	w.WriteHeader(code)
-	h.render(w, "account.html", data)
+	h.render(w, code, "account.html", data)
 }
 
 // accountPassword changes the signed-in user's own password; the current one must be given again.
-// Existing sessions and app passwords stay valid (same gap as the CLI reset).
+// Other browser sessions are revoked; the current session and app passwords stay valid.
 func (h *Handler) accountPassword(w http.ResponseWriter, r *http.Request) {
 	id := h.session(r)
 	if id == nil || !h.Auth.SameOrigin(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if h.Auth.Throttled(r, id.User.Username) {
+		h.renderAccount(w, r, id, "Too many failed attempts. Try again later.", false, http.StatusTooManyRequests)
+		return
+	}
 	if _, ok := h.Auth.Users.CheckPassword(r.Context(), id.User.Username, r.FormValue("current")); !ok {
+		h.Auth.Fail(r, id.User.Username)
 		h.renderAccount(w, r, id, "Current password is wrong, or this account signs in with SSO and has no password.", false, http.StatusBadRequest)
 		return
 	}
@@ -99,7 +103,10 @@ func (h *Handler) accountPassword(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		http.Error(w, "could not change password", http.StatusInternalServerError)
 	default:
-		h.Auth.RevokeOtherSessions(r, id.User) // a changed password signs every other browser out; app passwords stay
+		if err := h.Auth.RevokeOtherSessions(r, id.User); err != nil {
+			h.renderAccount(w, r, id, "Password changed, but other browsers could not be signed out. Try signing them out from your account page.", false, http.StatusInternalServerError)
+			return
+		}
 		h.renderAccount(w, r, id, "Password changed. Other browsers were signed out.", true, http.StatusOK)
 	}
 }
@@ -190,7 +197,7 @@ func (h *Handler) activityPage(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = append(rows, activityRow{When: time.Unix(e.At, 0).UTC().Format("02 Jan 2006, 15:04:05"), Who: who, What: e.Kind, Path: "Home/" + e.Path})
 	}
-	h.render(w, "activity.html", map[string]any{"Active": "activity", "User": id.User, "Rows": rows, "Next": next, "Prev": prev, "Q": q})
+	h.render(w, http.StatusOK, "activity.html", map[string]any{"Active": "activity", "User": id.User, "Rows": rows, "Next": next, "Prev": prev, "Q": q})
 }
 
 type notificationRow struct {
@@ -214,7 +221,7 @@ func (h *Handler) notificationsPage(w http.ResponseWriter, r *http.Request) {
 	for _, n := range list {
 		rows = append(rows, notificationRow{When: when(n.At), Message: n.Message, Link: h.basePath() + n.Link, Unread: n.Unread})
 	}
-	h.render(w, "notifications.html", map[string]any{"Active": "notifications", "User": id.User, "Rows": rows})
+	h.render(w, http.StatusOK, "notifications.html", map[string]any{"Active": "notifications", "User": id.User, "Rows": rows})
 	_ = h.FS.MarkNotificationsSeen(r.Context(), id.User)
 }
 

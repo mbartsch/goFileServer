@@ -42,7 +42,7 @@ func (h *Handler) trashPage(w http.ResponseWriter, r *http.Request) {
 	for _, t := range items {
 		rows = append(rows, row{ID: t.ID, Name: baseName(t.ViewPath), Where: t.ViewPath, Size: sizeText(t.Size), Deleted: when(t.DeletedAt), IsDir: t.IsDir})
 	}
-	h.render(w, "trash.html", map[string]any{"Active": "trash", "User": id.User, "Items": rows, "Message": r.URL.Query().Get("m")})
+	h.render(w, http.StatusOK, "trash.html", map[string]any{"Active": "trash", "User": id.User, "Items": rows, "Message": r.URL.Query().Get("m")})
 }
 
 func baseName(p string) string {
@@ -110,8 +110,7 @@ func (h *Handler) versionsPage(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
 	n, vs, err := h.FS.Versions(r.Context(), id.User, p)
 	if errors.Is(err, files.ErrNotExist) || errors.Is(err, files.ErrIsDir) || errors.Is(err, vfs.ErrForbidden) {
-		w.WriteHeader(http.StatusNotFound)
-		h.render(w, "message.html", map[string]any{"Title": "No versions", "Text": "That file does not exist or has no version history."})
+		h.render(w, http.StatusNotFound, "message.html", map[string]any{"Title": "No versions", "Text": "That file does not exist or has no version history."})
 		return
 	}
 	if err != nil {
@@ -126,7 +125,7 @@ func (h *Handler) versionsPage(w http.ResponseWriter, r *http.Request) {
 	for _, v := range vs {
 		rows = append(rows, row{ID: v.ID, Size: sizeText(v.Size), Created: when(v.CreatedAt)})
 	}
-	h.render(w, "versions.html", map[string]any{"Active": "files", "User": id.User, "Path": p, "Name": n.Entry.Name, "Items": rows, "Message": r.URL.Query().Get("m")})
+	h.render(w, http.StatusOK, "versions.html", map[string]any{"Active": "files", "User": id.User, "Path": p, "Name": n.Entry.Name, "Items": rows, "Message": r.URL.Query().Get("m")})
 }
 
 func (h *Handler) versionRestore(w http.ResponseWriter, r *http.Request) {

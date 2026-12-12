@@ -116,7 +116,8 @@ func userKey(r *http.Request, ip, name string) string {
 	return "fail:" + ip + ":" + strings.ToLower(name)
 }
 
-func (a *Auth) throttled(r *http.Request, name string) bool {
+// Throttled reports whether password checks for name from the client IP are blocked.
+func (a *Auth) Throttled(r *http.Request, name string) bool {
 	ip := a.ClientIP(r)
 	return a.count(r, userKey(r, ip, name)) >= maxFailures || a.count(r, "fail:"+ip) >= maxFailuresPerIP
 }
@@ -132,7 +133,7 @@ func (a *Auth) Fail(r *http.Request, name string) {
 func (a *Auth) Authenticate(r *http.Request) (*Identity, error) {
 	ctx := r.Context()
 	if name, pass, ok := r.BasicAuth(); ok {
-		if a.throttled(r, name) {
+		if a.Throttled(r, name) {
 			return nil, ErrThrottled
 		}
 		if u, ok := a.Users.CheckAppPassword(ctx, name, pass); ok {

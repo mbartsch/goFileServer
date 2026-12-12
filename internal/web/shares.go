@@ -68,7 +68,6 @@ func (h *Handler) renderShares(w http.ResponseWriter, r *http.Request, id *auth.
 		}
 		rows = append(rows, row)
 	}
-	w.WriteHeader(code)
 	type incomingRow struct{ Name, Owner, Perms, Expires string }
 	var incoming []incomingRow
 	if in, err := h.FS.IncomingShares(r.Context(), id.User); err == nil {
@@ -80,7 +79,7 @@ func (h *Handler) renderShares(w http.ResponseWriter, r *http.Request, id *auth.
 			incoming = append(incoming, incomingRow{i.Name, i.Owner, permText(i.Permissions), exp})
 		}
 	}
-	h.render(w, "shares.html", map[string]any{"Active": "shares", "User": id.User, "Shares": rows, "Incoming": incoming, "Message": msg, "Path": r.URL.Query().Get("path")})
+	h.render(w, code, "shares.html", map[string]any{"Active": "shares", "User": id.User, "Shares": rows, "Incoming": incoming, "Message": msg, "Path": r.URL.Query().Get("path")})
 }
 
 // sharePerms reads the permission checkboxes of the create and edit forms (read is always on).
@@ -229,11 +228,11 @@ func (h *Handler) linkPage(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "too many attempts", http.StatusTooManyRequests)
 			return
 		}
-		h.render(w, "message.html", map[string]any{"Title": "Link not found", "Text": "This link does not exist or has expired."})
+		h.render(w, http.StatusOK, "message.html", map[string]any{"Title": "Link not found", "Text": "This link does not exist or has expired."})
 		return
 	}
 	if !h.linkUnlocked(r, sh) {
-		h.render(w, "link_password.html", map[string]any{"Token": token})
+		h.render(w, http.StatusOK, "link_password.html", map[string]any{"Token": token})
 		return
 	}
 	rel := r.PathValue("rest")
@@ -272,7 +271,7 @@ func (h *Handler) linkPage(w http.ResponseWriter, r *http.Request) {
 	for _, k := range kids {
 		items = append(items, item{Name: k.Name, URL: base + "/" + escapePath(path.Join(rel, k.Name)), Size: sizeText(k.Size), IsDir: k.IsDir})
 	}
-	h.render(w, "link.html", map[string]any{"Title": sh.Name, "Items": items})
+	h.render(w, http.StatusOK, "link.html", map[string]any{"Title": sh.Name, "Items": items})
 }
 
 func (h *Handler) linkUnlock(w http.ResponseWriter, r *http.Request) {
@@ -284,8 +283,7 @@ func (h *Handler) linkUnlock(w http.ResponseWriter, r *http.Request) {
 	sh, err := h.FS.LinkPublic(r.Context(), token)
 	if err != nil || !h.FS.CheckLinkPassword(r.Context(), sh, r.FormValue("password")) {
 		h.Auth.FailLink(r)
-		w.WriteHeader(http.StatusForbidden)
-		h.render(w, "link_password.html", map[string]any{"Token": token, "Error": "Wrong password."})
+		h.render(w, http.StatusForbidden, "link_password.html", map[string]any{"Token": token, "Error": "Wrong password."})
 		return
 	}
 	sid := auth.RandomToken()

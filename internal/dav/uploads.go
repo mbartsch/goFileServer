@@ -207,6 +207,9 @@ func (h *Handler) assemble(w http.ResponseWriter, r *http.Request, u *users.User
 		http.Error(w, "bad destination", http.StatusBadRequest)
 		return
 	}
+	if !h.writable(w, r, u, dst) {
+		return
+	}
 	list, err := chunks(dir)
 	if err != nil {
 		fail(w, r, err)

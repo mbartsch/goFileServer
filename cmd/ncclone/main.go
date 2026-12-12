@@ -84,18 +84,39 @@ func run(cfgPath string) error {
 	}
 	uploadDir := cfg.UploadTempDir()
 	srv := &http.Server{Addr: cfg.Listen, Handler: logRequests(h), ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute}
-	go janitor(ctx, store, uploadDir, cfg.DataDir, ap.prune)
+	slog.Info("listening", "addr", cfg.Listen, "base_url", cfg.BaseURL, "db", cfg.Database.Driver)
+	return serve(ctx, srv, func(ctx context.Context) {
+		janitor(ctx, store, uploadDir, cfg.DataDir, ap.prune)
+	})
+}
+
+func serve(ctx context.Context, srv *http.Server, runJanitor func(context.Context)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	janitorDone := make(chan struct{})
+	go func() {
+		defer close(janitorDone)
+		runJanitor(ctx)
+	}()
+	shutdownDone := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		srv.Shutdown(sctx)
+		err := srv.Shutdown(sctx)
+		if err != nil {
+			err = errors.Join(err, srv.Close())
+		}
+		shutdownDone <- err
 	}()
-	slog.Info("listening", "addr", cfg.Listen, "base_url", cfg.BaseURL, "db", cfg.Database.Driver)
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	err := srv.ListenAndServe()
+	cancel() // Also stop the janitor when the listener fails to start.
+	shutdownErr := <-shutdownDone
+	<-janitorDone
+	if !errors.Is(err, http.ErrServerClosed) {
+		return errors.Join(err, shutdownErr)
 	}
-	return nil
+	return shutdownErr
 }
 
 // newServer migrates the database and returns the full HTTP handler.

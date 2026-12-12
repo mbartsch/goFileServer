@@ -83,6 +83,14 @@ func (h *Handler) versions(w http.ResponseWriter, r *http.Request, u *users.User
 			http.Error(w, "destination must be the restore folder", http.StatusBadRequest)
 			return
 		}
+		n, _, err := h.FS.VersionsByID(r.Context(), u, fileID)
+		if err != nil {
+			failVersion(w, r, err)
+			return
+		}
+		if !h.writable(w, r, u, n.ViewPath) {
+			return
+		}
 		if err := h.FS.RestoreVersionByID(r.Context(), u, fileID, versionID); err != nil {
 			failVersion(w, r, err)
 			return

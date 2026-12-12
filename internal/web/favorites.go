@@ -41,7 +41,7 @@ func (h *Handler) favoritesPage(w http.ResponseWriter, r *http.Request) {
 	for _, n := range nodes {
 		hits = append(hits, h.hitFor(n))
 	}
-	h.render(w, "favorites.html", map[string]any{"Active": "files", "User": id.User, "Hits": hits})
+	h.render(w, http.StatusOK, "favorites.html", map[string]any{"Active": "files", "User": id.User, "Hits": hits})
 }
 
 // hitFor describes a node as a result row linking to the folder that shows it.

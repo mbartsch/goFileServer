@@ -36,7 +36,7 @@ func (h *Handler) searchPage(w http.ResponseWriter, r *http.Request) {
 		hits, truncated := h.search(r.Context(), id.User, strings.ToLower(q))
 		data["Hits"], data["Truncated"] = hits, truncated
 	}
-	h.render(w, "search.html", data)
+	h.render(w, http.StatusOK, "search.html", data)
 }
 
 func (h *Handler) search(ctx context.Context, u *users.User, q string) (hits []searchHit, truncated bool) {
