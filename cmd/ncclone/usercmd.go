@@ -89,9 +89,6 @@ func userRun(ctx context.Context, us *users.Service, args []string, in io.Reader
 	if err != nil {
 		return err
 	}
-	if u == nil {
-		return users.ErrNotFound
-	}
 	update := func(admin, disabled bool) error {
 		return us.Update(ctx, u.ID, u.DisplayName, u.Email, admin, disabled, u.Quota)
 	}
@@ -141,9 +138,10 @@ func password(in io.Reader) (string, error) {
 		return pw, nil
 	}
 	fmt.Fprint(os.Stderr, "new password: ")
-	line, err := bufio.NewReader(in).ReadString('\n')
-	if err != nil && line == "" {
+	line, _ := bufio.NewReader(in).ReadString('\n') // a last line without newline still counts
+	pw := strings.TrimRight(line, "\r\n")
+	if pw == "" { // an empty password would make an account anyone can enter by username
 		return "", errors.New("no password given")
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	return pw, nil
 }

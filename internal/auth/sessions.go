@@ -64,6 +64,13 @@ func (a *Auth) Sessions(r *http.Request, u *users.User) ([]SessionInfo, error) {
 	return out, nil
 }
 
+// SweepSessions deletes session rows older than the session lifetime. Their kv entries have expired by then, so
+// the rows would otherwise stay until their owner opens the account page.
+func (a *Auth) SweepSessions(ctx context.Context) error {
+	_, err := a.Users.DB.Exec(ctx, `DELETE FROM sessions WHERE created_at < ?`, time.Now().Add(-sessionTTL).Unix())
+	return err
+}
+
 // RevokeSession signs one of u's browsers out. Other users' ids are treated as missing.
 func (a *Auth) RevokeSession(ctx context.Context, u *users.User, id int64) error {
 	var h string

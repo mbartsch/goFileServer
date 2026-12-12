@@ -36,13 +36,15 @@ const (
 	maxLockTimeout     = time.Hour
 )
 
-var ifTokens = regexp.MustCompile(`<([^<>]+)>`)
+var ifTokens = regexp.MustCompile(`((?i:not)\s+)?<([^<>]+)>`)
 
-// heldTokens returns every token the If header presents.
+// heldTokens returns the tokens the If header presents. A token under Not does not count.
 func heldTokens(r *http.Request) map[string]bool {
 	out := map[string]bool{}
 	for _, m := range ifTokens.FindAllStringSubmatch(r.Header.Get("If"), -1) {
-		out[m[1]] = true
+		if m[1] == "" {
+			out[m[2]] = true
+		}
 	}
 	return out
 }
@@ -53,6 +55,43 @@ func lockKey(u *users.User, p string) string { return u.Username + "/" + p }
 func (t *lockTable) blocked(key string, held map[string]bool) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.blockedLocked(key, held)
+}
+
+// add inserts l unless a lock blocks it. Check and insert are one step, so two LOCKs cannot both win.
+func (t *lockTable) add(l *lock, held map[string]bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.blockedLocked(l.key, held) {
+		return false
+	}
+	t.m[l.token] = l
+	return true
+}
+
+// drop removes the locks at key and below it (the file was deleted or overwritten).
+func (t *lockTable) drop(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for tok, l := range t.m {
+		if l.key == key || strings.HasPrefix(l.key, key+"/") {
+			delete(t.m, tok)
+		}
+	}
+}
+
+// move re-keys the locks at oldKey and below it to newKey, so their tokens keep working at the new name.
+func (t *lockTable) move(oldKey, newKey string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, l := range t.m {
+		if l.key == oldKey || strings.HasPrefix(l.key, oldKey+"/") {
+			l.key = newKey + l.key[len(oldKey):]
+		}
+	}
+}
+
+func (t *lockTable) blockedLocked(key string, held map[string]bool) bool {
 	now := time.Now()
 	for tok, l := range t.m {
 		if now.After(l.expires) {
@@ -156,9 +195,10 @@ func (h *Handler) lock(w http.ResponseWriter, r *http.Request, u *users.User, t 
 		infinity: !strings.EqualFold(strings.TrimSpace(r.Header.Get("Depth")), "0"),
 		expires:  time.Now().Add(timeout),
 	}
-	h.locks.mu.Lock()
-	h.locks.m[l.token] = l
-	h.locks.mu.Unlock()
+	if !h.locks.add(l, heldTokens(r)) {
+		http.Error(w, "locked", http.StatusLocked) // another LOCK won while this one was saving the file
+		return
+	}
 	h.lockReply(w, r, t, l, status)
 }
 
@@ -173,7 +213,7 @@ func (h *Handler) lockReply(w http.ResponseWriter, r *http.Request, t target, l 
 	io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>`+
 		`<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>`+depth+`</D:depth>`+
 		`<D:owner>`+html.EscapeString(l.owner)+`</D:owner><D:timeout>Second-`+strconv.Itoa(int(time.Until(l.expires).Seconds()))+`</D:timeout>`+
-		`<D:locktoken><D:href>`+l.token+`</D:href></D:locktoken><D:lockroot><D:href>`+html.EscapeString(t.prefix+"/"+t.path)+`</D:href></D:lockroot>`+
+		`<D:locktoken><D:href>`+l.token+`</D:href></D:locktoken><D:lockroot><D:href>`+html.EscapeString(h.href(t.prefix, t.path, false))+`</D:href></D:lockroot>`+
 		`</D:activelock></D:lockdiscovery></D:prop>`)
 }
 

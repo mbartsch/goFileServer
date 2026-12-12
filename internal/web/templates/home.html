@@ -1,5 +1,5 @@
 {{template "head" "Home · ncclone"}}
-<main class="files-shell" data-file-manager data-dav-url="{{.CurrentDAV}}" data-dav-root="{{.DAVRoot}}" data-view-path="{{.ViewPath}}" data-zip-url="{{.BasePath}}/zip" data-favorite-url="{{.BasePath}}/favorites" data-thumb-url="{{.BasePath}}/thumb">
+<main class="files-shell" data-file-manager data-dav-url="{{.CurrentDAV}}" data-dav-root="{{.DAVRoot}}" data-view-path="{{.ViewPath}}" data-total="{{.Total}}" data-query="{{.Query}}" data-zip-url="{{.BasePath}}/zip" data-favorite-url="{{.BasePath}}/favorites" data-thumb-url="{{.BasePath}}/thumb">
 {{template "header" .}}
 <nav class="breadcrumbs" aria-label="Breadcrumb"><ol>
   {{range .Crumbs}}<li>{{if .Current}}<span aria-current="page">{{.Name}}</span>{{else}}<a href="{{.URL}}">{{.Name}}</a>{{end}}</li>{{end}}
@@ -8,7 +8,7 @@
   <div><h1>Your files</h1><p class="muted">A little more space for what matters.</p></div>
   <div class="toolbar-actions">
     <form method="get" action="{{.BasePath}}/search" role="search"><input id="search-all" type="search" name="q" placeholder="Search all files" aria-label="Search all files" autocomplete="off"></form>
-    <input id="filter" type="search" placeholder="Filter this folder" aria-label="Filter files in this folder" autocomplete="off">
+    <input id="filter" type="search" value="{{.Query}}" placeholder="Filter this folder" aria-label="Filter files in this folder" autocomplete="off">
     <a class="button secondary" href="{{.BasePath}}/favorites">★ Favorites</a>
     <button id="new-folder" class="secondary" type="button">New folder</button>
     <button id="upload-folder-button" class="secondary" type="button">Upload folder</button>
@@ -21,16 +21,18 @@
 <p id="status" class="notice" role="status" aria-live="polite"></p>
 <div id="bulk-bar" class="notice" role="region" aria-label="Selected items" hidden>
   <span id="bulk-count"></span>
+  <button id="select-folder" class="secondary" type="button" hidden>Select all {{.Total}} in this folder</button>
   <button id="bulk-zip" class="secondary" type="button">Download zip</button>
   <button id="bulk-move" class="secondary" type="button">Move/Copy</button>
   <button id="bulk-delete" class="danger" type="button">Delete</button>
+  <button id="bulk-delete-all" class="danger" type="button" hidden>Delete all {{.Total}} in this folder</button>
 </div>
 <progress id="upload-progress" aria-label="Upload progress" hidden></progress>
 <p id="file-error" class="notice error" role="alert" hidden></p>
 <section class="file-panel" aria-label="Files in this folder">
 {{if .Items}}
 <table class="file-table" id="file-list">
-  <thead><tr><th scope="col" class="pick-col"><input type="checkbox" id="select-all" aria-label="Select all items"></th><th scope="col" aria-sort="none"><button class="sort" type="button" data-sort="name">Name</button></th><th scope="col" class="size" aria-sort="none"><button class="sort" type="button" data-sort="size">Size</button></th><th scope="col" class="modified" aria-sort="none"><button class="sort" type="button" data-sort="mtime">Modified · UTC</button></th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+  <thead><tr><th scope="col" class="pick-col"><input type="checkbox" id="select-all" aria-label="Select all items"></th><th scope="col" aria-sort="{{if eq .SortKey "name"}}{{if .SortDesc}}descending{{else}}ascending{{end}}{{else}}none{{end}}"><a class="sort" href="{{.SortName}}">Name</a></th><th scope="col" class="size" aria-sort="{{if eq .SortKey "size"}}{{if .SortDesc}}descending{{else}}ascending{{end}}{{else}}none{{end}}"><a class="sort" href="{{.SortSize}}">Size</a></th><th scope="col" class="modified" aria-sort="{{if eq .SortKey "mtime"}}{{if .SortDesc}}descending{{else}}ascending{{end}}{{else}}none{{end}}"><a class="sort" href="{{.SortMTime}}">Modified · UTC</a></th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
   <tbody>{{range .Items}}
     <tr data-file data-name="{{.Name}}" data-url="{{.DAVURL}}" data-etag="{{.ETag}}" data-directory="{{.IsDir}}" data-path="{{.ViewPath}}"{{if .NoMove}} data-nomove{{end}} data-size="{{.Size}}" data-mtime="{{.Timestamp}}">
       <td class="pick-col"><input type="checkbox" class="pick" aria-label="Select {{.Name}}"></td>
@@ -52,6 +54,7 @@
     </tr>
   {{end}}</tbody>
 </table>
+{{if gt .Pages 1}}<nav class="pager" aria-label="Pages">{{if .PrevURL}}<a class="button secondary" href="{{.PrevURL}}">← Previous</a>{{end}}<span>Page {{.Page}} of {{.Pages}} · {{.Total}} items</span>{{if .NextURL}}<a class="button secondary" href="{{.NextURL}}">Next →</a>{{end}}</nav>{{end}}
 {{else}}
 <div class="empty-state">
   <span class="file-icon folder-icon" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M7 14a3 3 0 0 1 3-3h10l4 4h14a3 3 0 0 1 3 3v20H7V14Z" fill="currentColor" opacity=".12"/><path d="M7 14a3 3 0 0 1 3-3h10l4 4h14a3 3 0 0 1 3 3v20H7V14Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></span>

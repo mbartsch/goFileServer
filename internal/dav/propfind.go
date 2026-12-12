@@ -79,7 +79,7 @@ type prop struct {
 }
 
 // props returns all properties we know for e. perms are the oc:permissions letters.
-func (h *Handler) props(e *files.Entry, u *users.User, perms string) []prop {
+func (h *Handler) props(e *files.Entry, u *users.User, perms, quota string) []prop {
 	p := func(ns, local, inner string) prop { return prop{xml.Name{Space: ns, Local: local}, inner} }
 	out := []prop{
 		p(nsDAV, "getlastmodified", time.Unix(e.MTime, 0).UTC().Format(http.TimeFormat)),
@@ -99,7 +99,7 @@ func (h *Handler) props(e *files.Entry, u *users.User, perms string) []prop {
 		return append(out,
 			p(nsDAV, "resourcetype", "<d:collection/>"),
 			p(nsDAV, "quota-used-bytes", strconv.FormatInt(e.Size, 10)),
-			p(nsDAV, "quota-available-bytes", "-3"), // -3 = unlimited in Nextcloud
+			p(nsDAV, "quota-available-bytes", quota),
 		)
 	}
 	cs := ""
@@ -261,10 +261,19 @@ func (h *Handler) propfind(w http.ResponseWriter, r *http.Request, u *users.User
 		fail(w, r, err)
 		return
 	}
+	room, err := h.FS.QuotaRoom(r.Context(), u)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	quota := "-3" // -3: no quota (Nextcloud reads it as unlimited)
+	if room >= 0 {
+		quota = strconv.FormatInt(room, 10)
+	}
 	m := newMultistatus()
-	m.add(h.href(t.prefix, t.path, n.Entry.IsDir), h.props(n.Entry, u, permissions(n, u)), want)
+	m.add(h.href(t.prefix, t.path, n.Entry.IsDir), h.props(n.Entry, u, permissions(n, u), quota), want)
 	for _, k := range kids {
-		m.add(h.href(t.prefix, k.ViewPath, k.Entry.IsDir), h.props(k.Entry, u, permissions(k, u)), want)
+		m.add(h.href(t.prefix, k.ViewPath, k.Entry.IsDir), h.props(k.Entry, u, permissions(k, u), quota), want)
 	}
 	m.send(w)
 }

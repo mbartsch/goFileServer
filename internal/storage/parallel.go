@@ -27,9 +27,7 @@ func NewGroup(ctx context.Context) *Group {
 }
 
 // Record notes a failure from work the caller ran itself.
-func (g *Group) Record(err error) { g.record(err) }
-
-func (g *Group) record(err error) {
+func (g *Group) Record(err error) {
 	if err != nil {
 		g.mu.Lock()
 		if g.err == nil {
@@ -52,10 +50,10 @@ func (g *Group) Go(fn func() error) {
 		g.wg.Add(1)
 		go func() {
 			defer func() { <-g.sem; g.wg.Done() }()
-			g.record(fn())
+			g.Record(fn())
 		}()
 	default:
-		g.record(fn())
+		g.Record(fn())
 	}
 }
 

@@ -4,6 +4,8 @@ Audit date: 2026-12-11. Read-only audit. No code was changed. Tests: `go vet` cl
 
 Resolution update (2026-12-12): all seven **Must fix** findings below are repaired. The original findings remain as an audit record. Regression tests cover redirect validation, DAV lock enforcement, account/login throttling, HTML headers, job panic recovery, shutdown ordering and session-revocation failures. Full suites pass on SQLite (161 tests) and isolated PostgreSQL (162 tests), plus `go vet ./...`, formatting and diff checks. See `docs/HANDOVER.md` for details and validation limits.
 
+Should-fix resolution (2026-12-12): items 9–15, 17–19, 22–23, 25–32 and 34 are fixed or covered by tests. Open by decision: 16 (paged listing breaks client-side filter and sort), 21 part 2 (walk X-Forwarded-For past trusted proxies), 24 fail-closed (a Redis outage would lock out all logins). See `docs/HANDOVER.md`.
+
 ## What this repo does
 
 ncclone is a self-hosted file server, like Nextcloud. Users log in on a web page or with a desktop sync app, then browse, upload, share and trash files. Files live in a local folder or an S3 bucket. Account and share data live in SQLite or PostgreSQL.

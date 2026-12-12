@@ -15,6 +15,47 @@ Last updated: 2026-12-12.
 - SQLite open failures identify the absolute database filename and retain the original driver error. Cannot-open/read-only errors suggest checking the database folder, file and permissions; invalid/corrupt files keep their own diagnosis. Database directories are not created automatically. Configuration and data-folder failures also name the failed startup operation for server and offline commands.
 - The new CLI regressions reproduced the old failures, then passed with the repair. All 23 tests in the affected CLI/database packages and the full SQLite suite (175 tests across 14 packages) pass. `go vet ./...`, Go formatting and `git diff --check` are clean. PostgreSQL and container smoke tests were not repeated for this change; direct read-only-file reproduction on Windows was skipped.
 
+## Should-fix audit repairs (2026-12-12)
+Fixed from `pending-sec.md` items 9–13, 14, 18, 22, 27, 32, 34 (the ones confirmed open by code reading):
+- **9** MOVE re-keys locks of the source (and below) to the new path; the overwritten target's locks are dropped; DELETE drops the path's locks (`lockTable.move/drop`, `dav.go`).
+- **10** LOCK check and insert are one step under the lock table mutex (`lockTable.add`); a loser gets 423.
+- **11** `If` header: tokens under `Not` no longer count as held (`heldTokens`).
+- **12** Per-user job cap is checked and the job added under one lock (`jobSet.add`); the reservation is released on refusal.
+- **13** S3 folder check cancels its listing on return. **14** S3 `Remove` returns `ctx.Err()` when a cancelled batch reports no error.
+- **18** LOCK `lockroot` href built with `Handler.href` (base path and escaping).
+- **22** Throttle key hashes the lowercased name (`auth.UserKey`, exported for tests).
+- **27** Migration `009_lookup_indexes` (both dialects): shares recipient user/group and parent, mounts user/group.
+- **32** CLI `password()` refuses an empty line (`user add` and `user passwd`).
+- **34** `X-OC-MTime` must be finite and below `1<<40`. `quota-available-bytes` reports the home's `QuotaRoom` (`-3` when unlimited). Quota is the home's room for every folder, including mounts and group folders.
+- Tests: `internal/dav/pending_fixes_test.go`, `cmd/ncclone/password_test.go`. `TestAccountPasswordSharesLoginThrottle` now uses `auth.UserKey`. Full suite green (SQLite). Not run: Postgres (migration 009 untested there), `-race`.
+- Still open from `pending-sec.md`: 16, 17, 19, 21, 23–26, 28–31 (not verified this pass).
+
+## Remaining pending-sec fixes (2026-12-12)
+- **23** App password checked before the throttle; account-password success clears the per-user counter (`auth.Authenticate`).
+- **24** Counter store errors are logged (`kvFailed`), not dropped. Still not failing closed: a Redis outage would lock every login.
+- **25** IPv6 counted per /64 (`ipKey`, used by `ClientIP`, which also feeds the session IP column).
+- **26** PostgreSQL migrations run under `pg_advisory_xact_lock` (`db.Migrate` wrapper, `migrate` unchanged). SQLite unchanged.
+- **28** Successful account-password checks cached 60 s, keyed by HMAC of name and password with a per-process key. A hit re-reads the user by id and compares the stored hash, so change, disable and delete take effect at once. Test: `users/password_cache_test.go`.
+- **30** `StartSession` ends the browser's previous session. `SweepSessions` (hourly, via `a2.prune`) deletes rows older than the session TTL.
+- **17** Search walks limited to two at a time (`searchSlots`).
+- **29** `mount rescan` help says run only with the server stopped.
+- **31/20** `auth.hash` now delegates to exported `users.HashToken`; `LinkThrottled` uses `count`; dead `u == nil` removed; admin page loads memberships in one query (`MembershipsByUser`); `Group.record` merged into `Record`; `baseName` replaced by `path.Base`; `_ = dir` removed; three hand-rolled JSON encoders use `writeJSON`.
+- **19** Test gaps: redirect (`TestLocalNextRejectsExternalURLs`), upload onto locked file (`TestChunkFinalizeHonorsDestinationLock`), `If: (Not …)` (`pending_fixes_test.go`) now covered.
+- **21 part 2 (done):** `ClientIP` walks `X-Forwarded-For` from the right, past trusted proxies; the first other address is the client, unparsable hops stop the walk. Requires the proxy to append, not overwrite (not enforced). Test: `auth/auth_fixes_test.go`.
+- **24 (done, narrow):** the account-password Basic branch fails closed when the counters cannot be read: `ErrUnavailable`, HTTP 503, login form "temporarily unavailable". App passwords (DB only) and the change-password page are unchanged. Test uses `kv.Broken` (new helper). Browser sessions already fail with a store outage.
+- **16 measured, not changed** (temporary test, removed). Creating files ~18 ms each on this box. Folder `GET /` with N files, SQLite:
+  - 2 000 files: `Children` 128 ms, page 3.6 MB, 245 ms, ~49 MB allocated.
+  - 10 000 files: `Children` 822 ms, page 18 MB, 1.39 s, ~232 MB allocated.
+  - Roughly linear: 100 000 files would be ~180 MB HTML, ~14 s, ~2.3 GB allocated per request. Extrapolated, not measured.
+  - Paging still needs a decision (JS filter and sort act on all rows).
+- **16 built (2026-12-12):** folder page paged server-side, 200 rows per page (`web/listing.go`, `home()`). Filter (`?q=`), sort (`?sort=name|size|mtime&desc=1`) and page run in Go after `FS.Children`, which still returns the whole folder: HTML and allocation are bounded, the backend listing is not. Folders always first. Filter box reloads the page after 400 ms.
+  - Selection kept per folder in `sessionStorage` (`sel:<view path>`), across pages and reloads. Items keep name, URL, ETag, path, folder and move flags. Move/zip/delete work on the whole stored selection.
+  - "Select all N in this folder" (`#select-folder`) sets `all`. Zip and Move are disabled in that mode. "Delete all N" posts `POST /jobs` with `{"op":"delete","all":true,"dest","q"}`. The server lists the folder with the same filter (cap `maxDeleteAll` = 100 000) and deletes each item to the trash through the job runner (`op: "delete"`, no reservation).
+  - Tests: `web/listing_test.go` (filter, sort, paging, clamp; delete-all removes only matches, rejects `delete` without `all`). Full suite green on SQLite and PostgreSQL 17.
+  - Not tested in a browser: page navigation, sessionStorage behaviour, select-all flow, delete-all dialog.
+- **Not done, need decision:** 20/31 `escape` vs `html.EscapeString` and the `render` wrappers (left as is, same output), `sizeText` vs `humanBytes` (different units on purpose: binary vs decimal).
+- Tests: `auth/throttle_key_test.go`, `users/password_cache_test.go`, `db/migrate_concurrent_test.go`. Suite green on SQLite and on PostgreSQL 17 (`postgres:17-alpine`, `--tmpfs` data, no host mounts, port 55432; container stopped after the run). The concurrent-migrate test fails without the advisory lock (duplicate `pg_type` error) and passes with it. Migration 009 ran on PostgreSQL through the suite. Not run: `-race`.
+
 ## Must-fix audit repairs (2026-12-12)
 
 - Findings 1, 3, 4 and 7 from `pending-sec.md` are repaired: login redirects reject external URLs, account password checks share login throttling, HTML rendering sets security headers before its explicit status, and password changes report session-revocation failures without claiming sign-out succeeded.
@@ -313,7 +354,9 @@ An opus security review found no critical or high issues. Fixed:
 
 ## Cancel and temp cleanup (2026-12-11)
 - **Cancel:** the banner shows Cancel on a running job (`POST /jobs/{id}/cancel`, owner only). It cancels the job context; local and cross-storage copies check it before every file, so it stops at the next file (one huge file finishes first). The item in progress is rolled back by `files.transfer`'s failure path (runs with `WithoutCancel`: removes the staging folder `.ncc/tmp/<op>` and the operation row); finished items stay, the rest are not started; state `cancelled`. S3 server-side copy is not interruptible mid-object. Test: `TestCancelledCopyLeavesNothingBehind`.
-- **Temp cleanup:** staging is removed on success (`cleanupTransfer`), on failure/cancel (`rollbackTransfer`) and after a crash (`Recover` at startup replays `file_operations`). Gap: nothing sweeps `.ncc/tmp` entries that have no operation row (e.g. a failed rollback with the storage down); worth a janitor pass.
+- **Temp cleanup:** staging is removed on success (`cleanupTransfer`) and on failure/cancel (`rollbackTransfer`). `Recover` replays `file_operations` after a crash; it runs at startup (see "Recover at startup" below). See "Staging sweep" below.
+- **Staging sweep (2026-12-12, done):** `files.SweepStaging` (`files/lifecycle.go`) runs in the hourly janitor (`a2.prune` in `cmd/ncclone/main.go`). It removes `.ncc/tmp/<id>` folders of local storages that have no `file_operations` row and are older than 24 h; folders with a row are left to `Recover`. Test: `TestSweepStagingRemovesOnlyUnownedOldFolders`. Full suite green.
+- **Recover at startup (2026-12-12, done):** `newServer` (`cmd/ncclone/main.go`) calls `fs.Recover` before any request. A failure is logged (`slog.Error`), not fatal: the rest of the server runs and the unrecovered rows wait for the next start. Only the first failing operation stops that run of `Recover`. Full suite green. No CLI `recover` command: it would race live transfers in the server process (same hazard as `mount rescan`); add only with the server-stopped check.
 
 ## Batched fsync for small files in copies (2026-12-11)
 - `files.transfer` runs the copy under `storage.WithSyncBatch`: `Local.Write` skips its per-file fsync for files up to 1 MiB (`smallFile`) and queues them; the queue is fsynced after every 64 files (`batchFiles`) and once more (`syncs.Flush`) before the staged copy is verified and swapped in. Larger files, and uploads/PUT/anything outside a transfer, keep the per-file fsync as before. S3 ignores it. The files are renamed into the staging folder before they are synced, which is safe because the commit is the later swap and a crash earlier is rolled back by `Recover`. Windows needs a write handle to fsync (`OpenFile O_WRONLY`). Constants are not config (shortcut). Test: `TestSyncBatchDefersSmallFilesOnly`. Not measured.
@@ -323,7 +366,7 @@ An opus security review found no critical or high issues. Fixed:
 
 ## Next steps (2026-12-11, in order)
 1. (Done: the transfer UI was tried in a browser by the owner.)
-2. Janitor sweep for `.ncc/tmp` leftovers without an operation row.
+2. (Done 2026-12-12: `.ncc/tmp` orphan sweep and `Recover` at startup, see "Temp cleanup".)
 3. (Done: quota reservation, in-flight bytes in the usage bar, speed and ETA; see below.)
 4. R1 migration from a remote server, then R2 tiered storage.
 5. Later: persist jobs, parallel S3 copies, worker/fsync settings, DB spans and job metrics, Prometheus endpoint.

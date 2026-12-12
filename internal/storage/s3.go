@@ -128,7 +128,9 @@ func (s *S3) Stat(ctx context.Context, p string) (Info, error) {
 	if s3Err(err) != fs.ErrNotExist {
 		return Info{}, err
 	}
-	// Not a file: a dir if the marker exists or any key lives below it.
+	// Not a file: a dir if the marker exists or any key lives below it. The listing stops early, so cancel it on return.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	for o := range s.c.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: k + "/", MaxKeys: 1}) {
 		if o.Err != nil {
 			return Info{}, s3Err(o.Err)
@@ -266,6 +268,9 @@ func (s *S3) Remove(ctx context.Context, p string) error {
 		if first == nil {
 			first = e.Err
 		}
+	}
+	if first == nil {
+		first = ctx.Err() // a cancelled batch can end without an error while keys remain
 	}
 	return first
 }

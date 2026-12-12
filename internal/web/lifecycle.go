@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"time"
 
@@ -40,18 +41,9 @@ func (h *Handler) trashPage(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]row, 0, len(items))
 	for _, t := range items {
-		rows = append(rows, row{ID: t.ID, Name: baseName(t.ViewPath), Where: t.ViewPath, Size: sizeText(t.Size), Deleted: when(t.DeletedAt), IsDir: t.IsDir})
+		rows = append(rows, row{ID: t.ID, Name: path.Base(t.ViewPath), Where: t.ViewPath, Size: sizeText(t.Size), Deleted: when(t.DeletedAt), IsDir: t.IsDir})
 	}
 	h.render(w, http.StatusOK, "trash.html", map[string]any{"Active": "trash", "User": id.User, "Items": rows, "Message": r.URL.Query().Get("m")})
-}
-
-func baseName(p string) string {
-	for i := len(p) - 1; i >= 0; i-- {
-		if p[i] == '/' {
-			return p[i+1:]
-		}
-	}
-	return p
 }
 
 func (h *Handler) trashRestore(w http.ResponseWriter, r *http.Request) {

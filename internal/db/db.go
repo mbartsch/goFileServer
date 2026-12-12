@@ -159,7 +159,25 @@ func (t *Tx) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
 }
 
 // Migrate applies schema/<dialect>/NNN_*.sql files not yet applied, in order.
+// migrationLock serializes Migrate across nodes on PostgreSQL: two servers starting together would otherwise both
+// apply the same step and the second would fail.
+const migrationLock = 0x6e636c6f6e65
+
+// Migrate applies the pending schema files. On PostgreSQL the whole run holds an advisory lock: the lock transaction
+// stays open while the migration runs on its own connections, and a second node waits, then finds nothing to do.
 func (d *DB) Migrate(ctx context.Context) error {
+	if !d.PG {
+		return d.migrate(ctx)
+	}
+	return d.InTx(ctx, func(tx *Tx) error {
+		if err := tx.Lock(ctx, migrationLock); err != nil {
+			return err
+		}
+		return d.migrate(ctx)
+	})
+}
+
+func (d *DB) migrate(ctx context.Context) error {
 	dialect := "sqlite"
 	if d.PG {
 		dialect = "postgres"

@@ -3,6 +3,7 @@ package users
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -43,6 +45,7 @@ type User struct {
 type Service struct {
 	DB    *db.DB
 	Files *files.Service
+	pw    pwCache
 }
 
 // Usernames end up in URLs and in the home folder path, so keep them to a safe charset.
@@ -149,8 +152,66 @@ func (s *Service) SetProfile(ctx context.Context, id int64, displayName, email s
 // dummyHash keeps timing similar whether or not the user exists.
 var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("x"), bcrypt.DefaultCost)
 
+// pwCacheTTL is how long a successful account-password check is remembered. Desktop clients send the password
+// with every request; without this each one costs a name lookup and a bcrypt run.
+const pwCacheTTL = time.Minute
+
+// pwCache maps HMAC(username, password) to the user and the stored hash that matched. A hit is only used after
+// the user is read again by id: a deleted or disabled account, or a changed password (new stored hash), misses.
+// shortcut: the cache has no lock across nodes and is cleared at 10000 entries; move to kv if several nodes share the DB.
+type pwCache struct {
+	mu sync.Mutex
+	m  map[string]pwEntry
+}
+
+type pwEntry struct {
+	uid     int64
+	hash    string
+	expires time.Time
+}
+
+// pwKey keys the cache with a per-process secret, so the map holds no plain passwords.
+var pwKey = func() []byte {
+	b := make([]byte, 32)
+	rand.Read(b)
+	return b
+}()
+
+func pwCacheKey(username, password string) string {
+	m := hmac.New(sha256.New, pwKey)
+	m.Write([]byte(strings.ToLower(username) + "\x00" + password))
+	return string(m.Sum(nil))
+}
+
+func (s *Service) cachedPassword(ctx context.Context, key string) (*User, bool) {
+	s.pw.mu.Lock()
+	e, ok := s.pw.m[key]
+	s.pw.mu.Unlock()
+	if !ok || time.Now().After(e.expires) {
+		return nil, false
+	}
+	u, err := s.ByID(ctx, e.uid)
+	if err != nil || u.Disabled || u.passwordHash != e.hash {
+		return nil, false
+	}
+	return u, true
+}
+
+func (s *Service) rememberPassword(key string, u *User) {
+	s.pw.mu.Lock()
+	defer s.pw.mu.Unlock()
+	if s.pw.m == nil || len(s.pw.m) >= 10000 {
+		s.pw.m = map[string]pwEntry{}
+	}
+	s.pw.m[key] = pwEntry{uid: u.ID, hash: u.passwordHash, expires: time.Now().Add(pwCacheTTL)}
+}
+
 // CheckPassword verifies an account password. Disabled and password-less users never match.
 func (s *Service) CheckPassword(ctx context.Context, username, password string) (*User, bool) {
+	key := pwCacheKey(username, password)
+	if u, ok := s.cachedPassword(ctx, key); ok {
+		return u, true
+	}
 	u, err := s.ByName(ctx, username)
 	if err != nil || u.passwordHash == "" {
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
@@ -159,10 +220,12 @@ func (s *Service) CheckPassword(ctx context.Context, username, password string) 
 	if bcrypt.CompareHashAndPassword([]byte(u.passwordHash), []byte(password)) != nil || u.Disabled {
 		return nil, false
 	}
+	s.rememberPassword(key, u)
 	return u, true
 }
 
-func hashToken(t string) string {
+// HashToken is the SHA-256 of a token, hex. Used for session and app-password lookups.
+func HashToken(t string) string {
 	h := sha256.Sum256([]byte(t))
 	return hex.EncodeToString(h[:])
 }
@@ -174,14 +237,14 @@ func (s *Service) NewAppPassword(ctx context.Context, userID int64, name string)
 	rand.Read(b)
 	tok := hex.EncodeToString(b)
 	_, err := s.DB.Exec(ctx, `INSERT INTO app_passwords (user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?)`,
-		userID, name, hashToken(tok), time.Now().Unix())
+		userID, name, HashToken(tok), time.Now().Unix())
 	return tok, err
 }
 
 // CheckAppPassword returns the user owning token if the login name matches (case-insensitive like Nextcloud).
 func (s *Service) CheckAppPassword(ctx context.Context, username, token string) (*User, bool) {
 	var uid, apID, lastUsed int64
-	err := s.DB.QueryRow(ctx, `SELECT user_id, id, last_used FROM app_passwords WHERE token_hash = ?`, hashToken(token)).Scan(&uid, &apID, &lastUsed)
+	err := s.DB.QueryRow(ctx, `SELECT user_id, id, last_used FROM app_passwords WHERE token_hash = ?`, HashToken(token)).Scan(&uid, &apID, &lastUsed)
 	if err != nil {
 		return nil, false
 	}
@@ -209,6 +272,6 @@ func (s *Service) RevokeAccess(ctx context.Context, id int64) error {
 }
 
 func (s *Service) DeleteAppPassword(ctx context.Context, token string) error {
-	_, err := s.DB.Exec(ctx, `DELETE FROM app_passwords WHERE token_hash = ?`, hashToken(token))
+	_, err := s.DB.Exec(ctx, `DELETE FROM app_passwords WHERE token_hash = ?`, HashToken(token))
 	return err
 }

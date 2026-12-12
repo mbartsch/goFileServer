@@ -112,6 +112,24 @@ func (s *Service) DeleteGroup(ctx context.Context, id int64) error {
 	return err
 }
 
+// MembershipsByUser returns every user's group ids in one query, for pages that list all users.
+func (s *Service) MembershipsByUser(ctx context.Context) (map[int64][]int64, error) {
+	rows, err := s.DB.Query(ctx, `SELECT user_id, group_id FROM group_members`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]int64{}
+	for rows.Next() {
+		var uid, gid int64
+		if err := rows.Scan(&uid, &gid); err != nil {
+			return nil, err
+		}
+		out[uid] = append(out[uid], gid)
+	}
+	return out, rows.Err()
+}
+
 func (s *Service) Memberships(ctx context.Context, userID int64) ([]Group, error) {
 	rows, err := s.DB.Query(ctx, `SELECT DISTINCT g.id, g.name FROM groups g JOIN group_members m ON m.group_id = g.id WHERE m.user_id = ? ORDER BY g.name`, userID)
 	if err != nil {

@@ -16,6 +16,16 @@ const moveDest = document.querySelector("#move-dest");
 const moveError = document.querySelector("#move-error");
 let selectedRow = null;
 let targets = []; // rows the open move or delete dialog acts on
+let deleteAll = false; // the open delete dialog acts on every item of the folder (a server job)
+
+// Selection bookkeeping for the dialogs; the checkboxes themselves are handled in the file list block below.
+const selectionKey = () => `sel:${manager.dataset.viewPath}`;
+const writeSelectionClear = () => sessionStorage.removeItem(selectionKey());
+const forgetSelected = path => {
+  const s = JSON.parse(sessionStorage.getItem(selectionKey()) || '{"items":{},"all":false}');
+  delete s.items[path];
+  sessionStorage.setItem(selectionKey(), JSON.stringify(s));
+};
 let busy = false;
 
 function showError(element, message) {
@@ -184,7 +194,17 @@ document.querySelector("#file-list")?.addEventListener("click", event => {
   }
 });
 
+function openDeleteAll() {
+  deleteAll = true;
+  targets = [];
+  deleteError.hidden = true;
+  document.querySelector("#delete-description").textContent = `Delete all ${manager.dataset.total} items in this folder${manager.dataset.query ? " matching the filter" : ""} and everything inside them? They go to the trash.`;
+  deleteDialog.showModal();
+  deleteDialog.querySelector("[data-close]").focus();
+}
+
 function openDeleteDialog(rows) {
+  deleteAll = false;
   targets = rows;
   deleteError.hidden = true;
   document.querySelector("#delete-description").textContent = rows.length > 1
@@ -248,7 +268,27 @@ document.querySelector("#name-form").addEventListener("submit", async event => {
 
 document.querySelector("#delete-form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (busy || targets.length === 0) return;
+  if (busy) return;
+  if (deleteAll) {
+    deleteError.hidden = true;
+    setBusy(true, "Starting…");
+    try {
+      const response = await fetch(document.querySelector("#jobs").dataset.url, {
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ op: "delete", all: true, dest: manager.dataset.viewPath, q: manager.dataset.query, conflict: "skip" }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      writeSelectionClear();
+      deleteDialog.close();
+      window.dispatchEvent(new Event("jobs-changed")); // the header banner shows progress
+    } catch (error) {
+      showError(deleteError, error.message);
+    } finally {
+      setBusy(false);
+    }
+    return;
+  }
+  if (targets.length === 0) return;
   deleteError.hidden = true;
   setBusy(true, "Deleting…");
   let done = 0;
@@ -256,6 +296,7 @@ document.querySelector("#delete-form").addEventListener("submit", async event =>
     for (const row of targets) {
       await request("DELETE", row.dataset.url, { "If-Match": `"${row.dataset.etag}"` });
       done++;
+      forgetSelected(row.dataset.path);
     }
     window.location.reload();
   } catch (error) {
@@ -286,6 +327,7 @@ document.querySelector("#move-form").addEventListener("submit", async event => {
     if (response.status === 507) throw new Error(await response.text());
     if (!response.ok) throw new Error(`Could not start the transfer (${response.status}).`);
     moveDialog.close();
+    targets.forEach(row => forgetSelected(row.dataset.path));
     window.dispatchEvent(new Event("jobs-changed")); // the header banner takes over from here
   } catch (error) {
     showError(moveError, error.message);
@@ -428,49 +470,87 @@ moveNewName.addEventListener("keydown", event => {
   if (event.key === "Enter") { event.preventDefault(); createPendingFolder(); }
 });
 
-// Filter and sort (current folder only; folders always stay first).
+// Filter and sort run on the server: the folder page reloads with ?q= and ?sort=. Typing waits briefly first.
+const filterInput = document.querySelector("#filter");
+let filterTimer;
+filterInput.addEventListener("input", () => {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => {
+    const url = new URL(window.location.href);
+    const q = filterInput.value.trim();
+    if (q) url.searchParams.set("q", q); else url.searchParams.delete("q");
+    url.searchParams.delete("page");
+    if (url.href !== window.location.href) window.location.assign(url.href);
+  }, 400);
+});
+
+// Selection is kept per folder in sessionStorage, so it survives paging, sorting and reloads. Each item keeps what
+// the bulk actions need: name, DAV URL, ETag, view path, folder flag and move flag. "all" means every item of the folder.
 const fileList = document.querySelector("#file-list");
 if (fileList) {
+  const selectKey = `sel:${manager.dataset.viewPath}`;
+  const readSelection = () => JSON.parse(sessionStorage.getItem(selectKey) || '{"items":{},"all":false}');
+  const writeSelection = s => sessionStorage.setItem(selectKey, JSON.stringify(s));
+  const rowItem = row => ({ name: row.dataset.name, url: row.dataset.url, etag: row.dataset.etag, path: row.dataset.path, directory: row.dataset.directory, nomove: row.hasAttribute("data-nomove") });
+  const asTarget = item => ({ dataset: { name: item.name, url: item.url, etag: item.etag, path: item.path, directory: item.directory }, hasAttribute: attr => attr === "data-nomove" && item.nomove });
+  // Every selected item, on any page, as the dialogs and zip expect them.
+  const picked = () => Object.values(readSelection().items).map(asTarget);
   const rows = () => [...fileList.tBodies[0].rows];
-  document.querySelector("#filter").addEventListener("input", event => {
-    const q = event.target.value.trim().toLowerCase();
-    rows().forEach(row => { row.hidden = q !== "" && !row.dataset.name.toLowerCase().includes(q); });
-  });
-  fileList.querySelectorAll("[data-sort]").forEach(button => button.addEventListener("click", () => {
-    const th = button.closest("th");
-    const dir = th.getAttribute("aria-sort") === "ascending" ? -1 : 1;
-    fileList.querySelectorAll("th[aria-sort]").forEach(other => other.setAttribute("aria-sort", "none"));
-    th.setAttribute("aria-sort", dir === 1 ? "ascending" : "descending");
-    const key = button.dataset.sort;
-    const value = row => key === "name" ? row.dataset.name.toLowerCase() : key === "size" ? Number(row.dataset.size) : row.dataset.mtime;
-    const sorted = rows().sort((a, b) => {
-      if ((a.dataset.directory === "true") !== (b.dataset.directory === "true")) return a.dataset.directory === "true" ? -1 : 1;
-      const x = value(a), y = value(b);
-      return (x < y ? -1 : x > y ? 1 : 0) * dir;
-    });
-    fileList.tBodies[0].append(...sorted);
-  }));
-
-  // Selection and bulk actions.
   const bulkBar = document.querySelector("#bulk-bar");
   const selectAll = document.querySelector("#select-all");
-  const picked = () => rows().filter(row => !row.hidden && row.querySelector(".pick").checked);
+  const selectFolder = document.querySelector("#select-folder");
+  const bulkDelete = document.querySelector("#bulk-delete");
+  const bulkDeleteAll = document.querySelector("#bulk-delete-all");
+  const total = Number(manager.dataset.total);
   const refresh = () => {
-    const chosen = picked();
-    bulkBar.hidden = chosen.length === 0;
-    document.querySelector("#bulk-count").textContent = `${chosen.length} selected`;
+    const s = readSelection();
+    const n = s.all ? total : Object.keys(s.items).length;
+    bulkBar.hidden = n === 0;
+    document.querySelector("#bulk-count").textContent = s.all ? `All ${total} in this folder selected` : `${n} selected`;
+    bulkDelete.hidden = s.all;
+    bulkDeleteAll.hidden = !s.all;
+    selectFolder.hidden = s.all || total <= rows().length;
+    for (const id of ["#bulk-zip", "#bulk-move"]) document.querySelector(id).disabled = s.all;
+  };
+  // Show the checkboxes of this page from the stored selection.
+  const restore = () => {
+    const s = readSelection();
+    rows().forEach(row => { row.querySelector(".pick").checked = s.all || !!s.items[row.dataset.path]; });
+    selectAll.checked = rows().length > 0 && rows().every(row => row.querySelector(".pick").checked);
+    refresh();
+  };
+  // Leaving "all" turns it into an explicit list of what is checked on this page.
+  const leaveAll = s => {
+    if (!s.all) return;
+    s.all = false;
+    s.items = {};
+    rows().forEach(row => { if (row.querySelector(".pick").checked) s.items[row.dataset.path] = rowItem(row); });
   };
   fileList.addEventListener("change", event => {
-    if (event.target === selectAll) rows().forEach(row => { if (!row.hidden) row.querySelector(".pick").checked = selectAll.checked; });
-    refresh();
+    const s = readSelection();
+    leaveAll(s);
+    if (event.target === selectAll) {
+      rows().forEach(row => {
+        row.querySelector(".pick").checked = selectAll.checked;
+        if (selectAll.checked) s.items[row.dataset.path] = rowItem(row); else delete s.items[row.dataset.path];
+      });
+    } else if (event.target.classList.contains("pick")) {
+      const row = event.target.closest("tr");
+      if (event.target.checked) s.items[row.dataset.path] = rowItem(row); else delete s.items[row.dataset.path];
+    }
+    writeSelection(s);
+    restore();
   });
-  document.querySelector("#bulk-delete").addEventListener("click", () => { if (!busy) openDeleteDialog(picked()); });
+  selectFolder.addEventListener("click", () => { writeSelection({ items: {}, all: true }); restore(); });
+  bulkDelete.addEventListener("click", () => { if (!busy) openDeleteDialog(picked()); });
+  bulkDeleteAll.addEventListener("click", () => { if (!busy) openDeleteAll(); });
   document.querySelector("#bulk-move").addEventListener("click", () => { if (!busy) openMoveDialog(picked()); });
   document.querySelector("#bulk-zip").addEventListener("click", () => {
     const params = new URLSearchParams({ path: manager.dataset.viewPath });
-    picked().forEach(row => params.append("n", row.dataset.name));
+    picked().forEach(target => params.append("n", target.dataset.name));
     window.location.href = `${manager.dataset.zipUrl}?${params}`;
   });
+  restore();
 }
 
 // Preview: images, text, audio and video straight from the download URL. Text is fetched (first 512 KiB) and shown with

@@ -136,6 +136,11 @@ func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) 
 	if err != nil {
 		return nil, err
 	}
+	// Before any request: finish or roll back transfers a crash left behind. A failure is logged, not fatal, so one
+	// offline storage does not stop the other users; the unrecovered rows stay for the next start.
+	if err := fs.Recover(ctx); err != nil {
+		slog.Error("recover interrupted transfers", "err", err)
+	}
 	us := &users.Service{DB: d, Files: fs}
 	if err := bootstrapAdmin(ctx, us); err != nil {
 		return nil, err
@@ -147,6 +152,9 @@ func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) 
 		}
 	}
 	a := &auth.Auth{Users: us, KV: store, BaseURL: cfg.BaseURL, Secure: cfg.Secure(), TrustedProxies: cfg.TrustedProxies}
+	if strings.HasPrefix(cfg.BaseURL, "https://") && len(cfg.TrustedProxies) == 0 {
+		slog.Warn("base_url is https but trusted_proxies is empty: behind a reverse proxy, every client shares the proxy's address for login throttling; set trusted_proxies")
+	}
 	base, _ := url.Parse(cfg.BaseURL)
 	basePath := strings.TrimSuffix(base.Path, "/")
 
@@ -170,7 +178,10 @@ func newServer(ctx context.Context, cfg *config.Config, d *db.DB) (*app, error) 
 
 	a2 := &app{handler: limitBodies(mux), kv: store, files: fs}
 	a2.prune = func(ctx context.Context) error {
-		return vfsvc.Prune(ctx, time.Duration(cfg.Retention.VersionDays)*24*time.Hour, time.Duration(cfg.Retention.TrashDays)*24*time.Hour)
+		return errors.Join(
+			vfsvc.Prune(ctx, time.Duration(cfg.Retention.VersionDays)*24*time.Hour, time.Duration(cfg.Retention.TrashDays)*24*time.Hour),
+			fs.SweepStaging(ctx, 24*time.Hour),
+			a.SweepSessions(ctx))
 	}
 	if basePath != "" {
 		a2.handler = http.StripPrefix(basePath, a2.handler)

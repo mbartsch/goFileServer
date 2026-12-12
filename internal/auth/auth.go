@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -28,8 +29,9 @@ const (
 )
 
 var (
-	ErrNoAuth    = errors.New("not authenticated")
-	ErrThrottled = errors.New("too many failed logins")
+	ErrNoAuth      = errors.New("not authenticated")
+	ErrThrottled   = errors.New("too many failed logins")
+	ErrUnavailable = errors.New("login temporarily unavailable")
 )
 
 type Auth struct {
@@ -58,7 +60,7 @@ func With(ctx context.Context, id *Identity) context.Context {
 	return context.WithValue(ctx, ctxKey{}, id)
 }
 
-// ClientIP returns the remote address, honoring X-Forwarded-For only from trusted proxies.
+// ClientIP returns the address a client is counted under. X-Forwarded-For is read only from trusted proxies.
 func (a *Auth) ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -68,24 +70,62 @@ func (a *Auth) ClientIP(r *http.Request) string {
 	if err != nil {
 		return host
 	}
-	for _, p := range a.TrustedProxies {
-		if p.Contains(ip) {
-			parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-			if c := strings.TrimSpace(parts[len(parts)-1]); c != "" {
-				return c
-			}
+	if !a.trusted(ip) {
+		return ipKey(ip)
+	}
+	// Each proxy appends the address it received from, so the list runs client first. Walk it from the right, past
+	// trusted proxies: the first other address is the client. Stop at anything unparsable.
+	hops := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	client := ip
+	for i := len(hops) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
 		}
+		client = addr
+		if !a.trusted(addr) {
+			break
+		}
+	}
+	return ipKey(client)
+}
+
+func (a *Auth) trusted(ip netip.Addr) bool {
+	for _, p := range a.TrustedProxies {
+		if p.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+// ipKey: one IPv6 site usually holds a whole /64, so counting single addresses lets it guess from many of them.
+func ipKey(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		p, _ := ip.Prefix(64)
+		return p.String()
 	}
 	return ip.String()
 }
 
+// kvFailed logs a store error on a counter. Throttling then counts as zero, so an outage would quietly switch
+// brute-force protection off; failing closed instead would lock everyone out during the same outage.
+func kvFailed(err error) {
+	if err != nil && !errors.Is(err, kv.ErrNotFound) {
+		slog.Warn("login throttle store", "err", err)
+	}
+}
+
 // FailLink / LinkThrottled count bad public-link tokens and passwords in their own bucket, so
 // hammering /s/... from an IP cannot lock that IP out of normal logins.
-func (a *Auth) FailLink(r *http.Request) { a.KV.Incr(r.Context(), "lfail:"+a.ClientIP(r), failWindow) }
+func (a *Auth) FailLink(r *http.Request) {
+	if _, err := a.KV.Incr(r.Context(), "lfail:"+a.ClientIP(r), failWindow); err != nil {
+		kvFailed(err)
+	}
+}
 func (a *Auth) LinkThrottled(r *http.Request) bool {
-	v, err := a.KV.Get(r.Context(), "lfail:"+a.ClientIP(r))
-	n, _ := strconv.Atoi(v)
-	return err == nil && n >= maxFailures
+	return a.count(r, "lfail:"+a.ClientIP(r)) >= maxFailures
 }
 
 // maxFlowStarts is how many Login Flow v2 flows one IP may start per failWindow. Each flow stores a few hundred
@@ -95,7 +135,11 @@ const maxFlowStarts = 20
 // FlowStartAllowed counts a Login Flow start from the client IP and reports whether it is within the limit.
 func (a *Auth) FlowStartAllowed(r *http.Request) bool {
 	n, err := a.KV.Incr(r.Context(), "lfs:"+a.ClientIP(r), failWindow)
-	return err != nil || n <= maxFlowStarts
+	if err != nil {
+		kvFailed(err)
+		return true
+	}
+	return n <= maxFlowStarts
 }
 
 // Failures are counted per (IP, username) so users behind one NAT or proxy do not lock each other out,
@@ -103,43 +147,84 @@ func (a *Auth) FlowStartAllowed(r *http.Request) bool {
 // shortcut: no account-wide counter (it would let anyone lock a victim out); add 2FA/captcha for distributed guessing.
 const maxFailuresPerIP = 10 * maxFailures
 
-func (a *Auth) count(r *http.Request, key string) int {
-	v, err := a.KV.Get(r.Context(), key)
-	n, _ := strconv.Atoi(v)
-	if err != nil {
-		return 0
+// counted reads a failure counter. A missing key is zero; any other error means the count is unknown.
+func (a *Auth) counted(ctx context.Context, key string) (int, error) {
+	v, err := a.KV.Get(ctx, key)
+	if errors.Is(err, kv.ErrNotFound) {
+		return 0, nil
 	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := strconv.Atoi(v)
+	return n, nil
+}
+
+func (a *Auth) count(r *http.Request, key string) int {
+	n, err := a.counted(r.Context(), key)
+	kvFailed(err)
 	return n
 }
 
-func userKey(r *http.Request, ip, name string) string {
-	return "fail:" + ip + ":" + strings.ToLower(name)
+// UserKey hashes the name: a raw name can exceed the key-value index limit, and then the counter write fails silently.
+func UserKey(ip, name string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(name)))
+	return "fail:" + ip + ":" + hex.EncodeToString(sum[:])
 }
 
 // Throttled reports whether password checks for name from the client IP are blocked.
 func (a *Auth) Throttled(r *http.Request, name string) bool {
+	blocked, err := a.throttleState(r, name)
+	kvFailed(err)
+	return blocked
+}
+
+// throttleState reports whether password checks for name from r's address are blocked. A non-nil error means the
+// counters could not be read, so the caller cannot tell whether the client is blocked.
+func (a *Auth) throttleState(r *http.Request, name string) (bool, error) {
 	ip := a.ClientIP(r)
-	return a.count(r, userKey(r, ip, name)) >= maxFailures || a.count(r, "fail:"+ip) >= maxFailuresPerIP
+	user, err := a.counted(r.Context(), UserKey(ip, name))
+	if err != nil {
+		return false, err
+	}
+	all, err := a.counted(r.Context(), "fail:"+ip)
+	if err != nil {
+		return false, err
+	}
+	return user >= maxFailures || all >= maxFailuresPerIP, nil
 }
 
 // Fail records a failed login attempt for name from the client IP.
 func (a *Auth) Fail(r *http.Request, name string) {
 	ip := a.ClientIP(r)
-	a.KV.Incr(r.Context(), userKey(r, ip, name), failWindow)
-	a.KV.Incr(r.Context(), "fail:"+ip, failWindow)
+	for _, key := range []string{UserKey(ip, name), "fail:" + ip} {
+		if _, err := a.KV.Incr(r.Context(), key, failWindow); err != nil {
+			kvFailed(err)
+		}
+	}
 }
 
 // Authenticate checks Basic credentials, then the session cookie.
 func (a *Auth) Authenticate(r *http.Request) (*Identity, error) {
 	ctx := r.Context()
 	if name, pass, ok := r.BasicAuth(); ok {
-		if a.Throttled(r, name) {
-			return nil, ErrThrottled
-		}
+		// App passwords are 288-bit random tokens, so they cannot be guessed and need no throttle. Checking them
+		// first means a client with a revoked password, or a fixed new one, is not blocked by old failures.
 		if u, ok := a.Users.CheckAppPassword(ctx, name, pass); ok {
 			return &Identity{User: u, AppPassword: pass}, nil
 		}
+		// Fail closed here: with the counters unreadable, password guesses are not limited, so refuse the check.
+		// App passwords above and session cookies below are not affected.
+		blocked, err := a.throttleState(r, name)
+		if err != nil {
+			kvFailed(err)
+			return nil, ErrUnavailable
+		}
+		if blocked {
+			return nil, ErrThrottled
+		}
 		if u, ok := a.Users.CheckPassword(ctx, name, pass); ok {
+			a.KV.Delete(ctx, UserKey(a.ClientIP(r), name))
 			return &Identity{User: u}, nil
 		}
 		a.Fail(r, name)
@@ -187,6 +272,10 @@ func (a *Auth) Require(h http.Handler) http.Handler {
 			http.Error(w, "too many failed logins, try again later", http.StatusTooManyRequests)
 			return
 		}
+		if err == ErrUnavailable {
+			http.Error(w, "login temporarily unavailable, try again shortly", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", `Basic realm="ncclone", charset="UTF-8"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -202,10 +291,7 @@ func (a *Auth) Require(h http.Handler) http.Handler {
 	})
 }
 
-func hash(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:])
-}
+func hash(s string) string { return users.HashToken(s) }
 
 // RandomToken returns 256 bits of randomness as hex.
 func RandomToken() string {
@@ -214,8 +300,10 @@ func RandomToken() string {
 	return hex.EncodeToString(b)
 }
 
-// StartSession logs the browser in as u.
+// StartSession logs the browser in as u. A session the browser already holds (another account's, on a shared
+// computer) ends first, so it does not stay valid for its full lifetime.
 func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u *users.User) error {
+	a.dropSession(r)
 	tok := RandomToken()
 	if err := a.KV.Set(r.Context(), "sess:"+hash(tok), strconv.FormatInt(u.ID, 10), sessionTTL); err != nil {
 		return err
@@ -229,10 +317,15 @@ func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u *users.Use
 	return nil
 }
 
-func (a *Auth) EndSession(w http.ResponseWriter, r *http.Request) {
+// dropSession ends the browser session in r, if it has one.
+func (a *Auth) dropSession(r *http.Request) {
 	if c, err := r.Cookie(cookieName); err == nil {
 		a.KV.Delete(r.Context(), "sess:"+hash(c.Value))
 		a.Users.DB.Exec(r.Context(), `DELETE FROM sessions WHERE token_hash = ?`, hash(c.Value))
 	}
+}
+
+func (a *Auth) EndSession(w http.ResponseWriter, r *http.Request) {
+	a.dropSession(r)
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.Secure})
 }

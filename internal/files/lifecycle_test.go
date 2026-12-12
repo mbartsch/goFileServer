@@ -351,6 +351,44 @@ func TestRecoveryCompletesInterruptedTrash(t *testing.T) {
 	}
 }
 
+func TestSweepStagingRemovesOnlyUnownedOldFolders(t *testing.T) {
+	ctx := context.Background()
+	s, sid, _ := lifecycleService(t)
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{".ncc/tmp/orphan", ".ncc/tmp/live"} {
+		if err := ensureDir(ctx, be, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := be.Write(ctx, ".ncc/tmp/orphan/new", strings.NewReader("x"), 1, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	o := operation{ID: "live", Kind: "copy", SrcSID: sid, SrcPath: "a", DstSID: sid, DstPath: "b"}
+	if err := s.beginOperation(ctx, &o); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh folder is kept: it may be about to get its row.
+	if err := s.SweepStaging(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.Stat(ctx, ".ncc/tmp/orphan"); err != nil {
+		t.Fatalf("fresh orphan removed: %v", err)
+	}
+	// Any age counts as old here; the folder with a row must still survive.
+	if err := s.SweepStaging(ctx, -time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.Stat(ctx, ".ncc/tmp/orphan"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("orphan staging folder kept: %v", err)
+	}
+	if _, err := be.Stat(ctx, ".ncc/tmp/live"); err != nil {
+		t.Fatalf("staging folder with a row removed: %v", err)
+	}
+}
+
 func TestPruneRemovesExpiredBytesAndMetadata(t *testing.T) {
 	ctx := context.Background()
 	s, sid, uid := lifecycleService(t)

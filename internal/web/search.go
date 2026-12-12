@@ -15,6 +15,9 @@ const (
 	searchMaxNodes = 20000
 )
 
+// searchSlots lets two searches walk at once, server-wide; each walk makes one database call per folder.
+var searchSlots = make(chan struct{}, 2)
+
 type searchHit struct {
 	Name, Where, SizeText, URL string
 	IsDir                      bool
@@ -33,6 +36,12 @@ func (h *Handler) searchPage(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(q)) < searchMinLen {
 		data["Message"] = "Type at least 2 characters."
 	} else {
+		select {
+		case searchSlots <- struct{}{}:
+			defer func() { <-searchSlots }()
+		case <-r.Context().Done():
+			return
+		}
 		hits, truncated := h.search(r.Context(), id.User, strings.ToLower(q))
 		data["Hits"], data["Truncated"] = hits, truncated
 	}

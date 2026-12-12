@@ -720,6 +720,86 @@ func (s *Service) cleanupTransfer(ctx context.Context, o operation) error {
 	return s.forgetOperation(ctx, o)
 }
 
+// SweepStaging removes staging folders under .ncc/tmp of local storages that no file_operations row owns (a rollback
+// that failed while the storage was down, or a crash before the row was written). Folders with a row belong to
+// Recover and are never touched; folders younger than maxAge may be about to get their row and are kept.
+func (s *Service) SweepStaging(ctx context.Context, maxAge time.Duration) error {
+	rows, err := s.DB.Query(ctx, `SELECT id FROM storages WHERE kind = 'local'`)
+	if err != nil {
+		return err
+	}
+	var sids []int64
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return err
+		}
+		sids = append(sids, sid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	var errs []error
+	for _, sid := range sids {
+		errs = append(errs, s.sweepStaging(ctx, sid, maxAge))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) sweepStaging(ctx context.Context, sid int64, maxAge time.Duration) error {
+	be, err := s.Backend(ctx, sid)
+	if err != nil {
+		return err
+	}
+	dirs, err := be.List(ctx, storage.Internal+"/tmp")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for _, d := range dirs {
+		if d.IsDir && time.Since(d.MTime) > maxAge {
+			stale = append(stale, d.Name)
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	rows, err := s.DB.Query(ctx, `SELECT id FROM file_operations`)
+	if err != nil {
+		return err
+	}
+	live := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		live[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	var errs []error
+	for _, name := range stale {
+		if live[name] {
+			continue
+		}
+		if err := be.Remove(ctx, path.Join(storage.Internal, "tmp", name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Recover completes committed transfers and repairs byte/metadata transitions interrupted by a restart.
 func (s *Service) Recover(ctx context.Context) error {
 	rows, err := s.DB.Query(ctx, `SELECT id, kind, file_id, src_storage_id, src_path, dst_storage_id, dst_path, actor_id, created_at, details

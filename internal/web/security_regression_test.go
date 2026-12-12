@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"ncclone/internal/auth"
 )
 
 func TestLocalNextRejectsExternalURLs(t *testing.T) {
@@ -80,7 +82,7 @@ func TestAccountPasswordSharesLoginThrottle(t *testing.T) {
 			e := browserServer(t, "")
 			ctx := context.Background()
 			// One attempt remains in the same bucket used by both endpoints.
-			if err := e.web.KV.Set(ctx, "fail:192.0.2.1:alice", "29", 15*time.Minute); err != nil {
+			if err := e.web.KV.Set(ctx, auth.UserKey("192.0.2.1", "alice"), "29", 15*time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			if source == "account" {

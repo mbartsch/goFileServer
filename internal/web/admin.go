@@ -127,6 +127,11 @@ func (h *Handler) renderAdmin(w http.ResponseWriter, r *http.Request, id *auth.I
 		oidcRows = append(oidcRows, oidcRow{c, h.basePath()})
 	}
 	aps, _ := h.Auth.Users.AppPasswords(ctx)
+	memberships, err := h.Auth.Users.MembershipsByUser(ctx)
+	if err != nil {
+		http.Error(w, "could not load group memberships", http.StatusInternalServerError)
+		return
+	}
 	rows := make([]userRow, 0, len(us))
 	for _, u := range us {
 		row := userRow{User: u, Groups: map[int64]bool{}}
@@ -138,10 +143,8 @@ func (h *Handler) renderAdmin(w http.ResponseWriter, r *http.Request, id *auth.I
 				row.AppPasswords = append(row.AppPasswords, a)
 			}
 		}
-		if ms, err := h.Auth.Users.Memberships(ctx, u.ID); err == nil {
-			for _, g := range ms {
-				row.Groups[g.ID] = true
-			}
+		for _, gid := range memberships[u.ID] {
+			row.Groups[gid] = true
 		}
 		rows = append(rows, row)
 	}

@@ -231,7 +231,7 @@ func contentType(name string) string {
 // mtimeHeader parses X-OC-MTime (unix seconds, sometimes sent with a fraction).
 func mtimeHeader(r *http.Request) int64 {
 	f, err := strconv.ParseFloat(r.Header.Get("X-OC-MTime"), 64)
-	if err != nil || f <= 0 {
+	if err != nil || !(f > 0 && f < 1<<40) { // NaN fails both comparisons
 		return 0
 	}
 	return int64(f)
@@ -299,6 +299,7 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request, u *users.User, 
 		fail(w, r, err)
 		return
 	}
+	h.locks.drop(lockKey(u, t.path))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -334,6 +335,10 @@ func (h *Handler) moveCopy(w http.ResponseWriter, r *http.Request, u *users.User
 	if err != nil {
 		fail(w, r, err)
 		return
+	}
+	if r.Method == "MOVE" && dst != t.path {
+		h.locks.drop(lockKey(u, dst)) // the overwritten file's locks
+		h.locks.move(lockKey(u, t.path), lockKey(u, dst))
 	}
 	h.fileHeaders(w, res.Entry)
 	if created {

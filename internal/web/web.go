@@ -135,6 +135,9 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		if err == auth.ErrThrottled {
 			msg = "Too many failed attempts. Try again later."
 		}
+		if err == auth.ErrUnavailable {
+			msg = "Sign-in is temporarily unavailable. Try again shortly."
+		}
 		h.render(w, http.StatusUnauthorized, "login.html", map[string]any{"Next": next, "Error": msg, "Username": r.FormValue("username"), "Providers": h.oidcConfigs()})
 		return
 	}
@@ -176,7 +179,7 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid folder path", http.StatusBadRequest)
 		return
 	}
-	dir, kids, err := h.FS.Children(r.Context(), id.User, p)
+	_, kids, err := h.FS.Children(r.Context(), id.User, p)
 	if errors.Is(err, files.ErrNotExist) || errors.Is(err, files.ErrNotDir) || errors.Is(err, files.ErrInvalid) || errors.Is(err, vfs.ErrForbidden) {
 		h.render(w, http.StatusNotFound, "message.html", map[string]any{"Title": "Folder not found", "Text": "This folder may have been moved or deleted."})
 		return
@@ -186,7 +189,6 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not open folder", http.StatusInternalServerError)
 		return
 	}
-	_ = dir
 	crumbs := []breadcrumb{{Name: "Home", URL: h.folderURL("")}}
 	if p != "" {
 		parts := strings.Split(p, "/")
@@ -199,6 +201,21 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 	currentDAV := davRoot + escapePath(p)
 	if p != "" {
 		currentDAV += "/"
+	}
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	key := r.URL.Query().Get("sort")
+	if key != "size" && key != "mtime" {
+		key = "name"
+	}
+	desc := r.URL.Query().Get("desc") == "1"
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	kids, total, pages := listing(kids, q, key, desc, page)
+	page = min(max(page, 1), pages)
+	st := listState{Dir: p, Query: q, Sort: key, Desc: desc, Page: page}
+	sortLink := func(k string) string {
+		s := st
+		s.Sort, s.Desc, s.Page = k, k == key && !desc, 1
+		return h.listURL(s)
 	}
 	favs, _ := h.FS.FavoriteIDs(r.Context(), id.User)
 	items := make([]fileItem, 0, len(kids))
@@ -214,7 +231,19 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
-	data := map[string]any{"Active": "files", "User": id.User, "BasePath": h.basePath(), "Items": items, "Crumbs": crumbs, "CurrentDAV": currentDAV, "DAVRoot": davRoot, "ViewPath": strings.Trim(p, "/")}
+	data := map[string]any{"Active": "files", "User": id.User, "BasePath": h.basePath(), "Items": items, "Crumbs": crumbs, "CurrentDAV": currentDAV, "DAVRoot": davRoot, "ViewPath": strings.Trim(p, "/"),
+		"Total": total, "Page": page, "Pages": pages, "Query": q, "SortKey": key, "SortDesc": desc,
+		"SortName": sortLink("name"), "SortSize": sortLink("size"), "SortMTime": sortLink("mtime")}
+	if page > 1 {
+		prev := st
+		prev.Page = page - 1
+		data["PrevURL"] = h.listURL(prev)
+	}
+	if page < pages {
+		next := st
+		next.Page = page + 1
+		data["NextURL"] = h.listURL(next)
+	}
 	if used, quota, err := h.FS.Usage(r.Context(), id.User); err == nil {
 		data["UsedText"] = sizeText(used)
 		if held := h.FS.Held(id.User); held > 0 {

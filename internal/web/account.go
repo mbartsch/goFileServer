@@ -1,7 +1,6 @@
 package web
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -233,9 +232,7 @@ func (h *Handler) notificationCount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, _ := h.FS.UnreadNotifications(r.Context(), id.User)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(map[string]int{"n": n})
+	writeJSON(w, map[string]int{"n": n})
 }
 
 func (h *Handler) accountProfile(w http.ResponseWriter, r *http.Request) {

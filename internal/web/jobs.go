@@ -78,20 +78,36 @@ func (h *Handler) jobStart(w http.ResponseWriter, r *http.Request) {
 		Op    string   `json:"op"`
 		Dest  string   `json:"dest"`
 		Paths []string `json:"paths"`
+		// All with Op "delete" deletes every item of Dest whose name contains Q (the folder's filter), not Paths.
+		All bool   `json:"all"`
+		Q   string `json:"q"`
 		// Conflict says what to do when the name exists at the destination: skip (default), replace (files only) or rename.
 		Conflict string `json:"conflict"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || (in.Op != "move" && in.Op != "copy") ||
-		len(in.Paths) == 0 || len(in.Paths) > maxJobItems || !slices.Contains([]string{"", "skip", "replace", "rename"}, in.Conflict) {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || !slices.Contains([]string{"move", "copy", "delete"}, in.Op) ||
+		(in.Op == "delete") != in.All || !slices.Contains([]string{"", "skip", "replace", "rename"}, in.Conflict) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if h.jobs.active(id.User.ID) >= maxJobsPerUser {
-		http.Error(w, "Too many transfers in progress. Wait for some to finish, or cancel one.", http.StatusTooManyRequests)
+	limit := maxJobItems
+	if in.All {
+		paths, err := h.matchingPaths(r.Context(), id.User, strings.Trim(in.Dest, "/"), strings.ToLower(strings.TrimSpace(in.Q)))
+		if err != nil {
+			http.Error(w, "could not list the folder", http.StatusInternalServerError)
+			return
+		}
+		in.Paths, limit = paths, maxDeleteAll
+	}
+	if len(in.Paths) == 0 || len(in.Paths) > limit {
+		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	j := &job{ID: auth.RandomToken(), Op: in.Op, Dest: strings.Trim(in.Dest, "/"), Total: len(in.Paths), State: "running", userID: id.User.ID, Items: names(in.Paths)}
-	res, err := h.FS.Reserve(r.Context(), id.User, j.Dest, in.Paths, in.Op == "move", in.Conflict)
+	sources := in.Paths
+	if in.Op == "delete" {
+		sources = nil // deleting needs no space: no reservation
+	}
+	res, err := h.FS.Reserve(r.Context(), id.User, j.Dest, sources, in.Op == "move", in.Conflict)
 	if errors.Is(err, vfs.ErrQuota) {
 		http.Error(w, "Not enough space: the selected items are bigger than your free quota.", http.StatusInsufficientStorage)
 		return
@@ -102,7 +118,13 @@ func (h *Handler) jobStart(w http.ResponseWriter, r *http.Request) {
 	// not the request's context: the job outlives it. Made here, so Cancel also works while the job waits for a slot.
 	base, cancel := context.WithCancel(res.With(vfs.Background(context.Background())))
 	j.cancel = cancel
-	snap := h.jobs.add(j)
+	snap, ok := h.jobs.add(j)
+	if !ok {
+		cancel()
+		res.Done()
+		http.Error(w, "Too many transfers in progress. Wait for some to finish, or cancel one.", http.StatusTooManyRequests)
+		return
+	}
 	go h.jobs.run(base, h.FS, id.User, j, in.Paths, in.Conflict, res)
 	writeJSON(w, snap)
 }
@@ -149,11 +171,20 @@ func (s *jobSet) run(base context.Context, fs *vfs.Service, u *users.User, j *jo
 		p = strings.Trim(p, "/")
 		s.update(j, func() { j.Current = path.Base(p) })
 		var size int64
-		if n, err := fs.Stat(ctx, u, p); err == nil {
+		if n, err := fs.Stat(ctx, u, p); err == nil && j.Op != "delete" {
 			size = n.Entry.Size
 		}
-		dst, overwrite, skip, err := resolveName(ctx, fs, u, j.Dest, path.Base(p), conflict)
-		if err == nil && !skip {
+		var (
+			dst             string
+			overwrite, skip bool
+			err             error
+		)
+		if j.Op == "delete" { // to the trash, like the Delete button
+			err = fs.Delete(ctx, u, p, vfs.Conditions{})
+		} else {
+			dst, overwrite, skip, err = resolveName(ctx, fs, u, j.Dest, path.Base(p), conflict)
+		}
+		if err == nil && !skip && j.Op != "delete" {
 			if j.Op == "copy" {
 				_, _, err = fs.Copy(ctx, u, p, dst, overwrite, vfs.Conditions{})
 			} else {
@@ -292,27 +323,24 @@ func (h *Handler) jobCancel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// active counts the user's jobs that are running or waiting for a slot.
-func (s *jobSet) active(uid int64) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	for _, j := range s.jobs {
-		if j.userID == uid && j.State == "running" {
-			n++
-		}
-	}
-	return n
-}
-
-func (s *jobSet) add(j *job) job {
+// add stores j unless its user already has maxJobsPerUser running or waiting jobs. Count and add share one lock.
+func (s *jobSet) add(j *job) (job, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sem == nil {
 		s.sem = make(chan struct{}, maxJobsRun)
 	}
+	n := 0
+	for _, o := range s.jobs {
+		if o.userID == j.userID && o.State == "running" {
+			n++
+		}
+	}
+	if n >= maxJobsPerUser {
+		return job{}, false
+	}
 	s.jobs = append(s.jobs, j)
-	return *j
+	return *j, true
 }
 
 func (s *jobSet) update(j *job, f func()) {

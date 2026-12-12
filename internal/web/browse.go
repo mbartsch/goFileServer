@@ -1,7 +1,6 @@
 package web
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -92,7 +91,5 @@ func (h *Handler) adminBrowse(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot read that folder", http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(res)
+	writeJSON(w, res)
 }
