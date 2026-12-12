@@ -3,6 +3,13 @@
 Read this first. Then read `docs/DESIGN.md` (architecture) and `README.md` (how to run).
 Last updated: 2026-12-12.
 
+## Friendly startup and CLI errors (2026-12-12)
+
+- Fatal command errors go directly to stderr with an `Error:` prefix, preserving real line breaks in usage text. Runtime logs keep their existing structured format.
+- User command syntax is checked before reading config or opening a database. Missing usernames, unknown commands and invalid `admin on|off` arguments include an explanation followed by readable usage.
+- SQLite open failures identify the absolute database filename and retain the original driver error. Cannot-open/read-only errors suggest checking the database folder, file and permissions; invalid/corrupt files keep their own diagnosis. Database directories are not created automatically. Configuration and data-folder failures also name the failed startup operation for server and offline commands.
+- The new CLI regressions reproduced the old failures, then passed with the repair. All 23 tests in the affected CLI/database packages and the full SQLite suite (175 tests across 14 packages) pass. `go vet ./...`, Go formatting and `git diff --check` are clean. PostgreSQL and container smoke tests were not repeated for this change; direct read-only-file reproduction on Windows was skipped.
+
 ## Must-fix audit repairs (2026-12-12)
 
 - Findings 1, 3, 4 and 7 from `pending-sec.md` are repaired: login redirects reject external URLs, account password checks share login throttling, HTML rendering sets security headers before its explicit status, and password changes report session-revocation failures without claiming sign-out succeeded.

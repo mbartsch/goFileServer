@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -16,7 +17,8 @@ import (
 	"github.com/XSAM/otelsql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"go.opentelemetry.io/otel/attribute"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed schema
@@ -28,7 +30,8 @@ type DB struct {
 }
 
 func Open(driver, dsn string) (*DB, error) {
-	var d *DB
+	var raw *sql.DB
+	var err error
 	switch driver {
 	case "sqlite":
 		q := url.Values{}
@@ -37,25 +40,39 @@ func Open(driver, dsn string) (*DB, error) {
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Set("_txlock", "immediate") // take the write lock at BEGIN, avoids upgrade deadlocks
-		raw, err := traced("sqlite", "file:"+filepath.ToSlash(dsn)+"?"+q.Encode())
-		if err != nil {
-			return nil, err
-		}
-		d = &DB{DB: raw}
+		raw, err = traced("sqlite", "file:"+filepath.ToSlash(dsn)+"?"+q.Encode())
 	case "postgres":
-		raw, err := traced("pgx", dsn)
-		if err != nil {
-			return nil, err
-		}
-		d = &DB{DB: raw, PG: true}
+		raw, err = traced("pgx", dsn)
 	default:
 		return nil, fmt.Errorf("unknown driver %q", driver)
 	}
-	if err := d.Ping(); err != nil {
-		d.Close()
+	if err == nil {
+		err = raw.Ping()
+	}
+	if err != nil {
+		if raw != nil {
+			raw.Close()
+		}
+		if driver == "sqlite" {
+			name := dsn
+			if abs, absErr := filepath.Abs(dsn); absErr == nil {
+				name = abs
+			}
+			hint := ""
+			var cause *sqlite.Error
+			if errors.As(err, &cause) {
+				switch cause.Code() & 0xff {
+				case sqlite3.SQLITE_CANTOPEN:
+					hint = "; check that the parent folder exists and ncclone has write permission to the database file, its folder and the temporary folder"
+				case sqlite3.SQLITE_READONLY:
+					hint = "; give ncclone write permission to the database file and its folder"
+				}
+			}
+			err = fmt.Errorf("cannot open SQLite database %q%s: %w", name, hint, err)
+		}
 		return nil, err
 	}
-	return d, nil
+	return &DB{DB: raw, PG: driver == "postgres"}, nil
 }
 
 // traced opens the database through otelsql: every query becomes a span and the pool reports db.client metrics.

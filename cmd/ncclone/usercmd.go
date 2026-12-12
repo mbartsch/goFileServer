@@ -31,10 +31,10 @@ Works with the server stopped or running: it talks to the same database. Deletin
 func offline(cfgPath string, fn func(ctx context.Context, us *users.Service, vs *vfs.Service) error) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("read configuration: %w", err)
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
-		return err
+		return fmt.Errorf("create data folder %q; check data_dir and folder permissions: %w", cfg.DataDir, err)
 	}
 	d, err := db.Open(cfg.Database.Driver, cfg.Database.DSN)
 	if err != nil {
@@ -56,8 +56,8 @@ func offline(cfgPath string, fn func(ctx context.Context, us *users.Service, vs 
 
 // userCmd manages accounts straight in the database.
 func userCmd(cfgPath string, args []string, in io.Reader, out io.Writer) error {
-	if len(args) == 0 {
-		return errors.New(userUsage)
+	if err := validateUserArgs(args); err != nil {
+		return err
 	}
 	return offline(cfgPath, func(ctx context.Context, us *users.Service, _ *vfs.Service) error {
 		return userRun(ctx, us, args, in, out)
@@ -65,6 +65,9 @@ func userCmd(cfgPath string, args []string, in io.Reader, out io.Writer) error {
 }
 
 func userRun(ctx context.Context, us *users.Service, args []string, in io.Reader, out io.Writer) error {
+	if err := validateUserArgs(args); err != nil {
+		return err
+	}
 	cmd, rest := args[0], args[1:]
 	if cmd == "list" {
 		all, err := us.List(ctx)
@@ -72,9 +75,6 @@ func userRun(ctx context.Context, us *users.Service, args []string, in io.Reader
 			fmt.Fprintf(out, "%s\tadmin=%t\tdisabled=%t\t%s\n", u.Username, u.IsAdmin, u.Disabled, u.Email)
 		}
 		return err
-	}
-	if len(rest) == 0 || !strings.Contains(" add passwd delete enable disable admin ", " "+cmd+" ") {
-		return errors.New(userUsage)
 	}
 	name := rest[0]
 	if cmd == "add" {
@@ -112,12 +112,28 @@ func userRun(ctx context.Context, us *users.Service, args []string, in io.Reader
 	case "disable":
 		return update(u.IsAdmin, true)
 	case "admin":
-		if len(rest) < 2 || (rest[1] != "on" && rest[1] != "off") {
-			return errors.New(userUsage)
-		}
 		return update(rest[1] == "on", u.Disabled)
 	}
 	return errors.New(userUsage)
+}
+
+func validateUserArgs(args []string) error {
+	var message string
+	switch {
+	case len(args) == 0:
+		message = "Choose a user command."
+	case args[0] == "list":
+		return nil
+	case !strings.Contains(" add passwd delete enable disable admin ", " "+args[0]+" "):
+		message = fmt.Sprintf("Unknown user command %q.", args[0])
+	case len(args) < 2 || args[1] == "":
+		message = fmt.Sprintf("user %s needs a username.", args[0])
+	case args[0] == "admin" && (len(args) < 3 || (args[2] != "on" && args[2] != "off")):
+		message = "user admin needs on or off after the username."
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s\n\n%s", message, userUsage)
 }
 
 func password(in io.Reader) (string, error) {
