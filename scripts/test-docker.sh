@@ -22,7 +22,8 @@ start_server() {
         --env NCCLONE_ADMIN_USER=admin \
         --env "NCCLONE_ADMIN_PASSWORD=$password" "$image" >/dev/null
     url="http://$(docker port "$container" 8080/tcp)"
-    curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 \
+    curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 1 \
+        --connect-timeout 2 --max-time 2 --retry-max-time 30 \
         "$url/status.php"
 }
 
