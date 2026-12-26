@@ -207,7 +207,7 @@ document.querySelectorAll(".slm-source-migration").forEach(function (form) {
   var labels = {
     action: "Action",
     source_scope: "Source scope",
-    storage_id: "Source storage ID",
+    storage_id: "Source storage",
     destination_storage_id: "Destination storage",
     destination_prefix: "Destination prefix",
     glob: "Filename glob",
