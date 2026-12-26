@@ -242,13 +242,29 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		items = append(items, item)
 	}
 	data := map[string]any{"Active": "files", "User": id.User, "BasePath": h.basePath(), "Items": items, "Crumbs": crumbs, "CurrentDAV": currentDAV, "DAVRoot": davRoot, "ViewPath": strings.Trim(p, "/"),
-		"Total": total, "Page": page, "Pages": pages, "Query": q, "SortKey": key, "SortDesc": desc,
+		"Total": total, "Page": page, "Query": q, "SortKey": key, "SortDesc": desc,
 		"SortName": sortLink("name"), "SortSize": sortLink("size"), "SortMTime": sortLink("mtime")}
 	pageURL := func(n int) string {
 		s := st
 		s.Page = n
 		return h.listURL(s)
 	}
+	addPager(data, page, pages, pageURL)
+	if used, quota, err := h.FS.Usage(r.Context(), id.User); err == nil {
+		data["UsedText"] = sizeText(used)
+		if held := h.FS.Held(id.User); held > 0 {
+			data["HeldText"], data["QuotaHeld"] = sizeText(held), held
+		}
+		if quota >= 0 {
+			data["QuotaText"], data["QuotaUsed"], data["QuotaMax"] = sizeText(quota), used, quota
+		}
+	}
+	h.render(w, http.StatusOK, "home.html", data)
+}
+
+// addPager sets what the "pager" template needs, except Total.
+func addPager(data map[string]any, page, pages int, pageURL func(int) string) {
+	data["Pages"] = pages
 	if page > 1 {
 		data["FirstURL"], data["PrevURL"] = pageURL(1), pageURL(page-1)
 	}
@@ -260,16 +276,6 @@ func (h *Handler) home(w http.ResponseWriter, r *http.Request) {
 		links = append(links, pageLink{N: n, URL: pageURL(n), Current: n == page})
 	}
 	data["PageLinks"] = links
-	if used, quota, err := h.FS.Usage(r.Context(), id.User); err == nil {
-		data["UsedText"] = sizeText(used)
-		if held := h.FS.Held(id.User); held > 0 {
-			data["HeldText"], data["QuotaHeld"] = sizeText(held), held
-		}
-		if quota >= 0 {
-			data["QuotaText"], data["QuotaUsed"], data["QuotaMax"] = sizeText(quota), used, quota
-		}
-	}
-	h.render(w, http.StatusOK, "home.html", data)
 }
 
 // pageLink is one number in the pager; N 0 is a gap.

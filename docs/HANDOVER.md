@@ -12,6 +12,15 @@ Last updated: 2026-12-23. The long change log through 2026-12-19 is in git: `git
 - 2026-12-26: a change to documentation only (`docs/` and root Markdown files) no longer runs the tests in CI. The required `test` check still reports success. `scripts/docs-only.sh` decides; releases and manual runs always test.
 - 2026-12-26, not released, not deployed: `ncclone -version` (or `--version`) prints the version, commit, build time (UTC), Go version and platform, without reading a configuration. Administrators see version, commit and build time at the foot of the web pages, as in 1.1. The Dockerfile and the release script set the build time.
 
+### Stress test fixes taken from 1.1 (for 1.0.6, not released, not deployed)
+
+A 4-hour stress test of 1.1 found four problems that 1.0 had too (#158 in 1.1). There is no database change.
+
+- A refused database connection is no longer answered as a wrong password (503, not counted as a failed login). New PostgreSQL connections wait up to 5 seconds for a free slot.
+- The trash page shows 200 items per page.
+- A folder listing looks up mounts and shares twice instead of four times.
+- The mirror follower pauses ten times as long as its last run took, at most a minute. The README says that mirrors are eventually consistent.
+
 ### Superseded copy jobs are a warning (not released, not deployed)
 
 On the admin Performance tab, copy jobs that ended with "source superseded" are now a warning with a count. They are no longer in the failed count or under Latest errors. Job states and stored data do not change. Test: `TestPerformanceTabSupersededJobsAreAWarning`.
