@@ -34,6 +34,7 @@ func (h *Handler) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/mounts/{id}/rescan", h.adminDoN(h.mountRescan))
 	mux.HandleFunc("POST /admin/mounts/rescan", h.adminDo(h.mountRescanAll))
 	mux.HandleFunc("POST /admin/mounts/{id}", h.adminDo(h.mountUpdate))
+	mux.HandleFunc("POST /admin/mounts/{id}/keys", h.adminDo(h.mountKeys))
 	mux.HandleFunc("POST /admin/oidc", h.adminDo(h.oidcSave))
 	mux.HandleFunc("POST /admin/oidc/{id}/delete", h.adminDo(h.oidcDelete))
 	mux.HandleFunc("POST /admin/mounts/{id}/delete", h.adminDo(h.mountDelete))
@@ -371,6 +372,15 @@ func (h *Handler) mountUpdate(r *http.Request) error {
 		return err
 	}
 	return h.FS.UpdateMount(r.Context(), id, r.FormValue("point"), r.FormValue("path"), r.FormValue("scope"), r.FormValue("scope_name"), r.FormValue("read_only") != "", r.FormValue("slm_only") != "")
+}
+
+// mountKeys changes the credentials of an S3 mount; an empty field keeps the stored key.
+func (h *Handler) mountKeys(r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	return h.FS.UpdateS3Keys(r.Context(), id, r.FormValue("access_key"), r.FormValue("secret_key"))
 }
 
 // oidcSave creates or updates a provider; an empty client secret keeps the stored one.

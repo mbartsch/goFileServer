@@ -1572,3 +1572,56 @@ func TestTrashPages(t *testing.T) {
 		t.Fatalf("restore: %d %s", w.Code, loc)
 	}
 }
+
+// The form shows masked keys as hints only, and only an administrator can change them.
+func TestMountKeysForm(t *testing.T) {
+	e := browserServer(t, "")
+	ctx := context.Background()
+	if err := e.web.FS.AddS3Mount(ctx, "Cloud", vfs.S3Mount{Endpoint: "127.0.0.1:1", Bucket: "b", AccessKey: "OLDACCESSKEY1234", SecretKey: "old-secret-key-abcd"}, "all", "", false, false); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := e.web.FS.Mounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/admin/mounts/%d/keys", ms[0].ID)
+	if w := e.request("POST", path, form("access_key", "NEWACCESSKEY5678"), true); w.Code != http.StatusForbidden {
+		t.Fatalf("not an administrator: %d", w.Code)
+	}
+	if err := e.users.Update(ctx, e.user.ID, "Alice", "", true, false, -1); err != nil {
+		t.Fatal(err)
+	}
+	body := e.request("GET", "/admin?tab=mounts", nil, true).Body.String()
+	for _, want := range []string{`action="` + path + `"`, `placeholder="******1234"`, `placeholder="******abcd"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	// No answer to a browser holds a real key, stored or just entered.
+	check := func(name, body string) {
+		t.Helper()
+		for _, leak := range []string{"OLDACCESSKEY", "old-secret", "NEWACCESSKEY", "new-secret", `value="******`} {
+			if strings.Contains(body, leak) {
+				t.Errorf("%s contains %s", name, leak)
+			}
+		}
+	}
+	for _, tab := range []string{"mounts", "slm", "quarantine", "perf", "groups", "folders", "sso", "users"} {
+		check(tab, e.request("GET", "/admin?tab="+tab, nil, true).Body.String())
+	}
+	for _, api := range []string{"/api/admin/slm/policies", "/admin/perf"} {
+		check(api, e.request("GET", api, nil, true).Body.String())
+	}
+	w := e.request("POST", path, form("access_key", "NEWACCESSKEY5678", "secret_key", "new-secret-key-efgh"), true)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unreachable bucket: %d", w.Code)
+	}
+	check("refused change", w.Body.String())
+	both := form("point", "Cloud", "scope", "all", "read_only", "on", "slm_only", "on")
+	if w := e.request("POST", strings.TrimSuffix(path, "/keys"), both, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "cannot be read-only") {
+		t.Fatalf("read-only mirror destination: %d", w.Code)
+	}
+	if w := e.request("POST", path, form(), true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "enter a new access key") {
+		t.Fatalf("empty form: %d", w.Code)
+	}
+}
