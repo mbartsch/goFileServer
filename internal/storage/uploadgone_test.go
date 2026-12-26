@@ -17,7 +17,7 @@ func TestMultipartReportsUploadGone(t *testing.T) {
 		w.Write([]byte(`<Error><Code>NoSuchUpload</Code></Error>`))
 	}))
 	defer srv.Close()
-	b, err := openS3(`{"Endpoint":"` + strings.TrimPrefix(srv.URL, "http://") + `","Bucket":"photos","AccessKey":"a","SecretKey":"b","PathStyle":true,"Region":"us-east-1"}`)
+	b, err := OpenS3(`{"Endpoint":"` + strings.TrimPrefix(srv.URL, "http://") + `","Bucket":"photos","AccessKey":"a","SecretKey":"b","PathStyle":true,"Region":"us-east-1"}`)
 	if err != nil {
 		t.Fatal(err)
 	}

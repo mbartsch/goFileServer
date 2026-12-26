@@ -244,7 +244,7 @@ func (s *Service) UpdateS3Keys(ctx context.Context, id int64, access, secret str
 		cfg["SecretKey"] = secret
 	}
 	b, _ := json.Marshal(cfg)
-	be, err := storage.Open(kind, string(b), "")
+	be, err := storage.OpenS3(string(b))
 	if err != nil {
 		return err
 	}
