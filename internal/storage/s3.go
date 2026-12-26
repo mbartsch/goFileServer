@@ -381,7 +381,8 @@ func (s *S3) Rename(ctx context.Context, from, to string) error {
 	return nil
 }
 
-func openS3(config string) (Backend, error) {
+// OpenS3 opens the bucket that the config of an "s3" storages row describes.
+func OpenS3(config string) (Backend, error) {
 	var c s3Config
 	if err := json.Unmarshal([]byte(config), &c); err != nil {
 		return nil, errors.New("s3: invalid config JSON")

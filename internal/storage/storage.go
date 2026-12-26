@@ -64,7 +64,7 @@ func Open(kind, config, dataDir string) (Backend, error) {
 		}
 		return NewLocal(c.Root, dataDir)
 	case "s3":
-		return openS3(config)
+		return OpenS3(config)
 	}
 	return nil, fmt.Errorf("unknown storage kind %q", kind)
 }

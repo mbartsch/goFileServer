@@ -2,19 +2,26 @@ package vfs
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"ncclone/internal/db"
 	"ncclone/internal/files"
+	"ncclone/internal/storage"
 )
 
 var ErrInvalidMount = errors.New("invalid mount")
+
+// errReadOnlySLM refuses a mount that is both read-only and a mirror or tier destination.
+var errReadOnlySLM = &files.Reason{Err: ErrInvalidMount, Text: "storage for mirror and tier jobs is always written to, so it cannot be read-only. Turn off one of the two"}
 
 type Mount struct {
 	ID        int64
@@ -26,6 +33,19 @@ type Mount struct {
 	ReadOnly  bool
 	StorageID int64
 	SLMOnly   bool
+	AccessKey string // S3 only, masked
+	SecretKey string // S3 only, masked
+}
+
+// maskKey hides a key except its last 4 characters. Of a short key nothing is shown.
+func maskKey(k string) string {
+	if len(k) < 12 {
+		if k == "" {
+			return ""
+		}
+		return "******"
+	}
+	return "******" + k[len(k)-4:]
 }
 
 // AddMount creates an admin-defined mount of a local directory at view path point.
@@ -59,6 +79,9 @@ func (s *Service) AddS3Mount(ctx context.Context, point string, m S3Mount, scope
 }
 
 func (s *Service) addMount(ctx context.Context, point, kind string, config any, subpath, scopeKind, scopeName string, readOnly, slmOnly bool) error {
+	if readOnly && slmOnly {
+		return errReadOnlySLM
+	}
 	unlock, lerr := s.lock(ctx, metaLock)
 	if lerr != nil {
 		return lerr
@@ -106,10 +129,14 @@ func (s *Service) scope(ctx context.Context, scopeKind, scopeName string) (uid, 
 }
 
 // UpdateMount changes where a mount appears, who sees it, whether it is read-only and its path:
-// the local folder, or the folder (prefix) inside an S3 bucket. Endpoint, bucket and keys stay: unmount and re-add to change them.
+// the local folder, or the folder (prefix) inside an S3 bucket. Endpoint and bucket stay: unmount and re-add to change them.
+// UpdateS3Keys changes the keys.
 // Files only in the old path leave the tree (they stay where they were). Shares and trash entries of those files stop working.
 // slmOnly hides the mount from users; it is stored on the storage row.
 func (s *Service) UpdateMount(ctx context.Context, id int64, point, path, scopeKind, scopeName string, readOnly, slmOnly bool) error {
+	if readOnly && slmOnly {
+		return errReadOnlySLM
+	}
 	unlock, lerr := s.lock(ctx, metaLock)
 	if lerr != nil {
 		return lerr
@@ -186,6 +213,127 @@ func (s *Service) UpdateMount(ctx context.Context, id int64, point, path, scopeK
 	})
 }
 
+// UpdateS3Keys replaces the credentials of an S3 mount; an empty key keeps the stored one. They are tried on the bucket
+// first, so a typo does not cut the mount off: reading and listing, and writing and deleting a small object unless the
+// mount is read-only. A mirror or tier destination is always written to, also one that an older version let be marked read-only.
+func (s *Service) UpdateS3Keys(ctx context.Context, id int64, access, secret string) error {
+	access, secret = strings.TrimSpace(access), strings.TrimSpace(secret)
+	if access == "" && secret == "" {
+		return &files.Reason{Err: ErrInvalidMount, Text: "enter a new access key, a new secret key or both"}
+	}
+	var sid int64
+	var kind, raw string
+	var readOnly, slmOnly bool
+	if err := s.Files.DB.QueryRow(ctx, `SELECT st.id, st.kind, st.config, m.read_only, st.slm_only FROM mounts m JOIN storages st ON st.id = m.storage_id WHERE m.id = ?`, id).Scan(&sid, &kind, &raw, &readOnly, &slmOnly); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return files.ErrNotExist
+		}
+		return err
+	}
+	if kind != "s3" {
+		return ErrInvalidMount
+	}
+	cfg := map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return err
+	}
+	if access != "" {
+		cfg["AccessKey"] = access
+	}
+	if secret != "" {
+		cfg["SecretKey"] = secret
+	}
+	b, _ := json.Marshal(cfg)
+	be, err := storage.OpenS3(string(b))
+	if err != nil {
+		return err
+	}
+	defer be.Close()
+	check, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	refused := func(what string, err error) error {
+		return &files.Reason{Err: ErrInvalidMount, Text: what + ", so the keys were not changed: " + err.Error()}
+	}
+	if _, err := be.Stat(check, storage.Internal); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return refused("the bucket cannot be read with these keys", err)
+	}
+	if !readOnly || slmOnly {
+		p := storage.Internal + "/key-check-" + rand.Text()
+		if _, err := be.Write(check, p, strings.NewReader("ok"), 2, time.Time{}); err != nil {
+			return refused("the bucket cannot be written with these keys", err)
+		}
+		if err := be.Remove(check, p); err != nil {
+			return refused("these keys cannot delete from the bucket (the test object "+p+" is still there)", err)
+		}
+	}
+	unlock, err := s.lock(ctx, metaLock)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = s.Files.DB.InTx(ctx, func(tx *db.Tx) error {
+		if err := migrationKeys(ctx, tx, sid, raw, string(b), cfg); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `UPDATE storages SET config = ? WHERE id = ? AND config = ? AND id = (SELECT storage_id FROM mounts WHERE id = ?)`, string(b), sid, raw, id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return &files.Reason{Err: ErrInvalidMount, Text: "the mount changed meanwhile, try again"}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return s.Files.InvalidateBackend(sid)
+}
+
+// migrationKeys brings new keys into the settings a blocked source migration of storage sid keeps, so that a retry uses
+// them and does not put the old keys back. A running migration has them open, so the change is refused.
+func migrationKeys(ctx context.Context, tx *db.Tx, sid int64, old, config string, cfg map[string]any) error {
+	rows, err := tx.Query(ctx, `SELECT id, state, target_storage_id, replacement_config FROM slm_source_migrations
+		WHERE state <> 'done' AND (source_storage_id = ? OR target_storage_id = ?)`, sid, sid)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	targets := map[int64]string{}
+	for rows.Next() {
+		var id, target int64
+		var state, replacement string
+		if err := rows.Scan(&id, &state, &target, &replacement); err != nil {
+			return err
+		}
+		if state != "blocked" {
+			return &files.Reason{Err: ErrInvalidMount, Text: "a source migration of this storage is running: change the keys when it is finished or blocked"}
+		}
+		if target == sid {
+			targets[id] = replacement
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for id, raw := range targets {
+		c := map[string]any{}
+		if err := json.Unmarshal([]byte(raw), &c); err != nil {
+			return err
+		}
+		c["AccessKey"], c["SecretKey"] = cfg["AccessKey"], cfg["SecretKey"]
+		b, _ := json.Marshal(c)
+		if _, err := tx.Exec(ctx, `UPDATE slm_source_migrations SET replacement_config = ? WHERE id = ?`, string(b), id); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `UPDATE slm_source_migrations SET source_config = ? WHERE source_storage_id = ? AND source_config = ? AND state = 'blocked'`, config, sid, old)
+	return err
+}
+
 func (m Mount) ScopeKind() string {
 	k, _, ok := strings.Cut(m.Scope, ":")
 	if !ok {
@@ -211,8 +359,8 @@ func (s *Service) Mounts(ctx context.Context) ([]Mount, error) {
 		if err := rows.Scan(&m.ID, &m.Point, &m.Kind, &cfg, &m.Scope, &m.ReadOnly, &m.StorageID, &m.SLMOnly, &subpath); err != nil {
 			return nil, err
 		}
-		var c struct{ Root, Endpoint, Bucket, Prefix string }
-		json.Unmarshal([]byte(cfg), &c) // never read SecretKey into anything shown to the UI
+		var c struct{ Root, Endpoint, Bucket, Prefix, AccessKey, SecretKey string }
+		json.Unmarshal([]byte(cfg), &c) // the keys leave this function only masked
 		// Show a per-user mount as it was entered: the storage's folder plus the subpath.
 		if subpath != "" {
 			c.Prefix = path.Join(c.Prefix, subpath)
@@ -223,6 +371,7 @@ func (s *Service) Mounts(ctx context.Context) ([]Mount, error) {
 		m.Where, m.Path = c.Root, c.Root
 		if m.Kind == "s3" {
 			m.Path = strings.Trim(c.Prefix, "/")
+			m.AccessKey, m.SecretKey = maskKey(c.AccessKey), maskKey(c.SecretKey)
 			m.Where = "s3://" + c.Bucket + "/" + strings.Trim(c.Prefix, "/") + " @ " + c.Endpoint
 		}
 		out = append(out, m)
