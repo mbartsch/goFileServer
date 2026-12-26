@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -372,6 +373,45 @@ func TestSLMAdminTierSourceMigrationRequiresCurrentConfirmation(t *testing.T) {
 		if got := hidden(); got != step.hidden {
 			t.Errorf("after %q the start form is hidden: %v, want %v", step.change, got, step.hidden)
 		}
+	}
+}
+
+// The source storage is chosen by name. A policy keeps its storage in the edit form when it left the list.
+func TestSLMAdminSourceStorageList(t *testing.T) {
+	e := browserServer(t, "")
+	if err := e.users.Update(t.Context(), e.user.ID, "Alice", "", true, false, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.files.DB.Exec(t.Context(), `INSERT INTO storages (id,kind,config,slm_only) VALUES (90,'s3','{"Bucket":"photos","Endpoint":"s3.test","Secret":"hidden-key"}',FALSE),(91,'local','{"Root":"/backup"}',TRUE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := slm.SavePolicy(t.Context(), e.files.DB, slm.Policy{Action: "mirror", SourceScope: "storage", StorageID: 90, DestinationID: 91, PathPrefix: "docs"}); err != nil {
+		t.Fatal(err)
+	}
+	lists := func() []string {
+		t.Helper()
+		body := e.request("GET", "/admin?tab=slm", nil, true).Body.String()
+		if strings.Contains(body, "hidden-key") {
+			t.Fatal("the page shows a storage secret")
+		}
+		out := regexp.MustCompile(`(?s)<select[^>]* name="storage_id">.*?</select>`).FindAllString(body, -1)
+		if len(out) != 2 {
+			t.Fatalf("%d source lists, want the new and the edit form", len(out))
+		}
+		return out
+	}
+	got := lists()
+	if !strings.Contains(got[0], `<option value="90">photos @ s3.test · s3 · storage #90</option>`) || strings.Contains(got[0], `value="91"`) {
+		t.Errorf("new policy: %s", got[0])
+	}
+	if !strings.Contains(got[1], `<option value="90" selected>photos`) || strings.Count(got[1], "selected") != 1 {
+		t.Errorf("edit policy: %s", got[1])
+	}
+	if _, err := e.files.DB.Exec(t.Context(), `UPDATE storages SET slm_only = TRUE WHERE id = 90`); err != nil {
+		t.Fatal(err)
+	}
+	if got = lists(); strings.Contains(got[0], `value="90"`) || !strings.Contains(got[1], `<option value="90" selected>Storage #90 (no longer a source storage)`) {
+		t.Errorf("storage left the list: %v", got)
 	}
 }
 
