@@ -1151,7 +1151,7 @@ func TestHiddenMirrorGroup(t *testing.T) {
 	g, err := f.s.Users.CreateGroup(f.ctx, "debuggers")
 	f.must(err)
 	f.must(f.s.Users.SetGroups(f.ctx, f.b.ID, []int64{g.ID}))
-	f.must(f.s.AddMount(f.ctx, "Mirror", t.TempDir(), "group", "debuggers", true, true))
+	f.must(f.s.AddMount(f.ctx, "Mirror", t.TempDir(), "group", "debuggers", false, true))
 	if f.visible(f.b, "Mirror") {
 		t.Fatal("group bypassed SLM restriction")
 	}
