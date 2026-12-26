@@ -25,6 +25,7 @@ Phases 9 and 10 describe observability and deferred capability priorities below;
 ## Safety rules
 
 - Destructive actions require a persisted policy plan and explicit approval.
+- Mirrors are eventually consistent: a write does not wait for its mirror copies, so a mirror can be behind the main storage. See [Continuous mirror policies](../README.md#continuous-mirror-policies).
 - Pinned paths are excluded from tier and retirement plans, and never move while pinned.
 - Minimum verified-copy constraints block unsafe tier and retirement decisions.
 - Reads fail closed when no primary or verified newest-generation replica exists.
