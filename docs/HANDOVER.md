@@ -12,6 +12,10 @@ Last updated: 2026-12-23. The long change log through 2026-12-19 is in git: `git
 - 2026-12-26: a change to documentation only (`docs/` and root Markdown files) no longer runs the tests in CI. The required `test` check still reports success. `scripts/docs-only.sh` decides; releases and manual runs always test.
 - 2026-12-26, not released, not deployed: `ncclone -version` (or `--version`) prints the version, commit, build time (UTC), Go version and platform, without reading a configuration. Administrators see version, commit and build time at the foot of the web pages, as in 1.1. The Dockerfile and the release script set the build time.
 
+### Edit the credentials of an S3 mount (not released, not deployed, not in 1.1)
+
+Admin > Mounts has an "S3 credentials" form on each S3 mount. It shows `******` and the last 4 characters of each stored key (only `******` for keys under 12 characters). An empty field keeps its key. The new keys must read and list the bucket before they are saved, and write and delete a small object under `.ncc/`. A read-only mount skips the write test, unless it is a mirror or tier destination. A mount can no longer be both read-only and a mirror or tier destination: adding or saving one is refused, and existing ones keep working. Only this mount's storage changes: another mount of the same bucket, and the old storage of a mount whose path was changed, keep their keys. Tests: `TestUpdateS3Keys`, `TestMountKeysForm`.
+
 ### Stress test fixes taken from 1.1 (for 1.0.6, not released, not deployed)
 
 A 4-hour stress test of 1.1 found four problems that 1.0 had too (#158 in 1.1). There is no database change.

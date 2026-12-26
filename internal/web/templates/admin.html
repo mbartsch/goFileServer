@@ -281,6 +281,15 @@
       <p class="muted">Changing the path shows that location instead. Files that exist only in the old path leave the tree but stay where they are.</p>
       <div class="form-actions"><button type="submit">Save mount</button></div>
     </form>
+    {{if eq .Kind "s3"}}<form method="post" action="{{$.BasePath}}/admin/mounts/{{.ID}}/keys">
+      <h3>S3 credentials</h3>
+      <div class="form-grid">
+        <div class="field"><label for="ea{{.ID}}">Access key</label><input id="ea{{.ID}}" name="access_key" autocomplete="off" placeholder="{{or .AccessKey "not set"}}"></div>
+        <div class="field"><label for="ek{{.ID}}">Secret key</label><input id="ek{{.ID}}" name="secret_key" type="password" autocomplete="new-password" placeholder="{{or .SecretKey "not set"}}"></div>
+      </div>
+      <p class="muted">Only the last 4 characters of the current keys are shown. Leave a field empty to keep its key. New keys are tried on the bucket before they are saved{{if or .SLMOnly (not .ReadOnly)}}: a small test object is written and deleted{{end}}.</p>
+      <div class="form-actions"><button type="submit">Save credentials</button></div>
+    </form>{{end}}
     <form method="post" action="{{$.BasePath}}/admin/mounts/{{.ID}}/rescan" class="add-inline"><button class="small secondary" type="submit">Rescan {{.Point}} now</button></form>
     <form method="post" action="{{$.BasePath}}/admin/mounts/{{.ID}}/delete" class="danger-zone"><span class="muted">The folder or bucket itself is not touched.</span> <button class="small danger" type="submit">Unmount {{.Point}}</button></form>
   </div>
